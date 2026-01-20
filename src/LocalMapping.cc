@@ -23,12 +23,653 @@
 #include "Optimizer.h"
 #include "Converter.h"
 #include "GeometricTools.h"
+#include "PipeOverlay.h"
 
 #include<mutex>
 #include<chrono>
+#include <fstream>
+
+// Pipe / tunnel scale stabilization (monocular, experimental)
+#include <unordered_set>
+#include <unordered_map>
+#include <algorithm>
+#include <numeric>
+#include <cmath>
 
 namespace ORB_SLAM3
 {
+
+// Pipe radius soft-constraint injection into Local BA (implemented in Optimizer.cc)
+void SetPipeBAConstraint(const Eigen::Vector3f& center_w, const Eigen::Vector3f& axis_unit, float r_ref,
+                         const std::vector<MapPoint*>& mps, float sigma_r);
+void ClearPipeBAConstraint();
+
+
+namespace
+{
+// --------------------
+// Pipe / tunnel helpers (experimental)
+// --------------------
+static constexpr int kPipeDebugLogs = 1;
+
+// Axis fitting: number of covisibility KFs used for PCA.
+static constexpr int   kPipeAxisKFCount = 15;
+
+// Cross-section slice thickness (meters, in world scale of current map).
+static constexpr float kPipeSliceThicknessM = 0.5f;
+
+// MapPoint selection
+static constexpr int   kPipeMinObs = 3;
+static constexpr int   kPipeMinSectionPtsInit = 200;
+static constexpr int   kPipeMinSectionPts = 80;
+
+// Circle fit quality gating
+static constexpr float kPipeMaxFitRMSEAbs = 0.05f;   // meters
+static constexpr float kPipeMaxFitRMSERel = 0.10f;   // fraction of radius
+
+// Reference radius initialization (require consecutive stable fits)
+static constexpr int   kPipeInitConsecutive   = 3;
+static constexpr float kPipeInitRadiusRelTol  = 0.10f;   // 10% relative difference
+static constexpr float kPipeInitAxisCosTol    = 0.9848f; // cos(10 deg)
+
+struct PipeScaleState
+{
+    bool initialized = false;
+    float r_ref = 0.f;       // reference radius
+    float r_last_good = 0.f; // last accepted radius
+
+    // Last axis direction accepted by gating (unit vector)
+    bool has_last_good_axis = false;
+    Eigen::Vector3f last_good_axis = Eigen::Vector3f::Zero();
+
+    // Initialization staging: require several consecutive stable estimates
+    int init_count = 0;
+    float init_r_prev = 0.f;
+    Eigen::Vector3f init_axis_prev = Eigen::Vector3f::Zero();
+};
+
+static std::unordered_map<Map*, PipeScaleState> g_pipeStateByMap;
+
+inline PipeScaleState& GetPipeState(Map* pMap)
+{
+    return g_pipeStateByMap[pMap];
+}
+
+inline void ResetPipeStateAll()
+{
+    g_pipeStateByMap.clear();
+    PipeOverlayBuffer::Instance().Invalidate();
+}
+
+inline float MedianInPlace(std::vector<float> &v)
+{
+    if(v.empty()) return 0.f;
+    const size_t mid = v.size()/2;
+    std::nth_element(v.begin(), v.begin()+mid, v.end());
+    float m = v[mid];
+    if(v.size()%2==0)
+    {
+        std::nth_element(v.begin(), v.begin()+mid-1, v.end());
+        m = 0.5f*(m + v[mid-1]);
+    }
+    return m;
+}
+
+inline void OrthonormalBasisFromAxis(const Eigen::Vector3f &a_unit, Eigen::Vector3f &u, Eigen::Vector3f &v)
+{
+    Eigen::Vector3f ref = (std::fabs(a_unit.z()) < 0.9f) ? Eigen::Vector3f(0.f,0.f,1.f) : Eigen::Vector3f(0.f,1.f,0.f);
+    u = a_unit.cross(ref);
+    if(u.norm() < 1e-6f)
+    {
+        ref = Eigen::Vector3f(1.f,0.f,0.f);
+        u = a_unit.cross(ref);
+    }
+    u.normalize();
+    v = a_unit.cross(u);
+    v.normalize();
+}
+
+
+inline bool FitAxisFromLocalMapPointsCylinderDir(const std::vector<KeyFrame*> &vKFs,
+                                                 Eigen::Vector3f &a_unit)
+{
+    // -------- parameters (tune if needed) --------
+    const int   kMinPts        = 500;     // minimum unique points
+    const int   kOuterIters    = 12;      // axis optimization iterations
+    const float kStepInitDeg   = 6.0f;    // initial search step (deg)
+    const float kStepMinDeg    = 0.4f;    // min search step (deg)
+    const float kStepShrink    = 0.6f;    // shrink factor when no improvement
+    const float kTrimKeep      = 0.70f;   // keep best 70% residuals for score (trimmed RMS)
+    const float kHuberDelta    = 0.03f;   // huber delta in meters on radius residual (depends on your scale)
+    // --------------------------------------------
+
+    // 1) Collect unique MapPoints from local keyframes
+    std::unordered_set<MapPoint*> seen;
+    std::vector<Eigen::Vector3f> pts;
+    pts.reserve(6000);
+
+    for(KeyFrame* pKF : vKFs)
+    {
+        if(!pKF || pKF->isBad()) continue;
+        const std::vector<MapPoint*> vMPs = pKF->GetMapPointMatches();
+        for(MapPoint* pMP : vMPs)
+        {
+            if(!pMP || pMP->isBad()) continue;
+            if(pMP->Observations() < kPipeMinObs) continue;
+            if(!seen.insert(pMP).second) continue;
+
+            const Eigen::Vector3f P = pMP->GetWorldPos();
+            if(!std::isfinite(P.x()) || !std::isfinite(P.y()) || !std::isfinite(P.z())) continue;
+            pts.push_back(P);
+        }
+    }
+
+    if((int)pts.size() < kMinPts) return false;
+
+    // Helper: PCA axis (seed)
+    auto PCAAxis = [&](const std::vector<Eigen::Vector3f> &X, Eigen::Vector3f &axis, Eigen::Vector3f &mean)->bool
+    {
+        mean.setZero();
+        for(const auto &p : X) mean += p;
+        mean /= float(X.size());
+
+        Eigen::Matrix3f C = Eigen::Matrix3f::Zero();
+        for(const auto &p : X)
+        {
+            const Eigen::Vector3f d = p - mean;
+            C.noalias() += d * d.transpose();
+        }
+
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> es(C);
+        if(es.info() != Eigen::Success) return false;
+        axis = es.eigenvectors().col(2);
+        if(axis.norm() < 1e-9f) return false;
+        axis.normalize();
+        return axis.allFinite();
+    };
+
+    // Helper: robust 2D circle fit (IRLS on algebraic Kasa; returns rms of radius residual)
+    auto RobustCircleFit2D = [&](const std::vector<Eigen::Vector2f> &q,
+                                 Eigen::Vector2f &c, float &r, float &score)->bool
+    {
+        const int N = (int)q.size();
+        if(N < 80) return false;
+
+        // Initial Kasa fit: solve A*[D,E,F]^T = b  with:
+        // x^2 + y^2 + D x + E y + F = 0  => center = (-D/2, -E/2)
+        auto SolveKasa = [&](const std::vector<int> &idx, Eigen::Vector2f &cc, float &rr)->bool
+        {
+            Eigen::Matrix3f ATA = Eigen::Matrix3f::Zero();
+            Eigen::Vector3f ATb = Eigen::Vector3f::Zero();
+
+            for(int id : idx)
+            {
+                const float x = q[id].x();
+                const float y = q[id].y();
+                const float b = -(x*x + y*y);
+                Eigen::Vector3f a(x, y, 1.f);
+                ATA.noalias() += a * a.transpose();
+                ATb.noalias() += a * b;
+            }
+
+            Eigen::Vector3f sol = ATA.ldlt().solve(ATb);
+            if(!sol.allFinite()) return false;
+
+            const float D = sol[0], E = sol[1], F = sol[2];
+            const float cx = -0.5f * D;
+            const float cy = -0.5f * E;
+            const float r2 = cx*cx + cy*cy - F;
+            if(!(r2 > 1e-10f)) return false;
+
+            cc = Eigen::Vector2f(cx, cy);
+            rr = std::sqrt(r2);
+            return std::isfinite(rr);
+        };
+
+        std::vector<int> idx(N);
+        for(int i=0;i<N;++i) idx[i]=i;
+
+        // Initial
+        if(!SolveKasa(idx, c, r)) return false;
+
+        // IRLS refine (a few iterations)
+        for(int it=0; it<5; ++it)
+        {
+            // Compute residuals
+            std::vector<float> res(N);
+            res.reserve(N);
+            for(int i=0;i<N;++i)
+            {
+                const float di = (q[i] - c).norm();
+                res[i] = di - r;
+            }
+
+            // Robust weights (Huber)
+            std::vector<float> w(N, 1.f);
+            for(int i=0;i<N;++i)
+            {
+                const float a = std::fabs(res[i]);
+                if(a > kHuberDelta) w[i] = kHuberDelta / (a + 1e-12f);
+            }
+
+            // Weighted Kasa: build normal equations
+            Eigen::Matrix3f ATA = Eigen::Matrix3f::Zero();
+            Eigen::Vector3f ATb = Eigen::Vector3f::Zero();
+            for(int i=0;i<N;++i)
+            {
+                const float x = q[i].x();
+                const float y = q[i].y();
+                const float b = -(x*x + y*y);
+                Eigen::Vector3f arow(x, y, 1.f);
+                const float wi = w[i];
+                ATA.noalias() += wi * (arow * arow.transpose());
+                ATb.noalias() += wi * (arow * b);
+            }
+
+            Eigen::Vector3f sol = ATA.ldlt().solve(ATb);
+            if(!sol.allFinite()) break;
+
+            const float D = sol[0], E = sol[1], F = sol[2];
+            const float cx = -0.5f * D;
+            const float cy = -0.5f * E;
+            const float r2 = cx*cx + cy*cy - F;
+            if(!(r2 > 1e-10f)) break;
+
+            c = Eigen::Vector2f(cx, cy);
+            r = std::sqrt(r2);
+        }
+
+        // Final score: trimmed RMS of radius residuals
+        std::vector<float> absres;
+        absres.reserve(N);
+        for(int i=0;i<N;++i)
+        {
+            const float di = (q[i] - c).norm();
+            absres.push_back(std::fabs(di - r));
+        }
+        std::nth_element(absres.begin(),
+                         absres.begin() + (int)(kTrimKeep * absres.size()),
+                         absres.end());
+        const float thresh = absres[(int)(kTrimKeep * absres.size())];
+
+        double sum2 = 0.0;
+        int cnt = 0;
+        for(int i=0;i<N;++i)
+        {
+            const float di = (q[i] - c).norm();
+            const float e  = di - r;
+            if(std::fabs(e) <= thresh)
+            {
+                sum2 += double(e) * double(e);
+                ++cnt;
+            }
+        }
+        if(cnt < 80) return false;
+
+        score = std::sqrt(sum2 / double(cnt));
+        return std::isfinite(score);
+    };
+
+    // Helper: objective for a given axis a (lower is better)
+    auto AxisScore = [&](const Eigen::Vector3f &a)->float
+    {
+        Eigen::Vector3f a_unit = a;
+        if(a_unit.norm() < 1e-9f) return 1e9f;
+        a_unit.normalize();
+
+        Eigen::Vector3f u, v;
+        OrthonormalBasisFromAxis(a_unit, u, v);
+
+        // Project all points to plane coords (u,v), relative origin doesn't matter for circle fit
+        std::vector<Eigen::Vector2f> q;
+        q.reserve(pts.size());
+        for(const auto &P : pts)
+        {
+            q.emplace_back(u.dot(P), v.dot(P));
+        }
+
+        Eigen::Vector2f c2;
+        float r = 0.f;
+        float score = 1e9f;
+        if(!RobustCircleFit2D(q, c2, r, score)) return 1e9f;
+
+        // Additional penalty: degenerate/too small radius
+        if(!(r > 1e-4f) || !std::isfinite(r)) return 1e9f;
+        return score;
+    };
+
+    // 2) Seed axis from PCA on points
+    Eigen::Vector3f mean;
+    if(!PCAAxis(pts, a_unit, mean)) return false;
+
+    // 3) Local axis optimization around the seed:
+    // coordinate descent on the sphere using small rotations about two orthogonal directions
+    float bestScore = AxisScore(a_unit);
+    if(!(bestScore < 1e8f)) return false;
+
+    float stepDeg = kStepInitDeg;
+
+    for(int it=0; it<kOuterIters && stepDeg >= kStepMinDeg; ++it)
+    {
+        const float step = stepDeg * float(M_PI) / 180.f;
+
+        // Build tangent basis at current axis
+        Eigen::Vector3f b1, b2;
+        OrthonormalBasisFromAxis(a_unit, b1, b2);
+
+        auto rotate = [&](const Eigen::Vector3f &axis, const Eigen::Vector3f &k, float ang)->Eigen::Vector3f
+        {
+            // Rodrigues rotation: axis rotated around k by ang
+            Eigen::Vector3f k_u = k.normalized();
+            const float c = std::cos(ang);
+            const float s = std::sin(ang);
+            return (axis * c) + (k_u.cross(axis) * s) + (k_u * (k_u.dot(axis)) * (1.f - c));
+        };
+
+        Eigen::Vector3f cand[4] = {
+            rotate(a_unit, b1, +step),
+            rotate(a_unit, b1, -step),
+            rotate(a_unit, b2, +step),
+            rotate(a_unit, b2, -step)
+        };
+
+        bool improved = false;
+        Eigen::Vector3f bestAxis = a_unit;
+
+        for(int k=0;k<4;++k)
+        {
+            Eigen::Vector3f a = cand[k];
+            if(a.norm() < 1e-9f) continue;
+            a.normalize();
+            // keep sign consistent
+            if(a.dot(a_unit) < 0.f) a = -a;
+
+            const float sc = AxisScore(a);
+            if(sc + 1e-6f < bestScore)
+            {
+                bestScore = sc;
+                bestAxis = a;
+                improved = true;
+            }
+        }
+
+        if(improved)
+        {
+            a_unit = bestAxis;
+        }
+        else
+        {
+            stepDeg *= kStepShrink; // shrink step if stuck
+        }
+    }
+
+    return a_unit.allFinite();
+}
+
+inline bool FitAxisFromKeyFrameCentersPCA(const std::vector<KeyFrame*> &vKFs, Eigen::Vector3f &a_unit)
+{
+    std::vector<Eigen::Vector3f> centers;
+    centers.reserve(vKFs.size());
+    Eigen::Vector3f mean = Eigen::Vector3f::Zero();
+    for(KeyFrame* pKF : vKFs)
+    {
+        if(!pKF || pKF->isBad()) continue;
+        const Eigen::Vector3f c = pKF->GetCameraCenter();
+        centers.push_back(c);
+        mean += c;
+    }
+    if(centers.size() < 3) return false;
+    mean /= float(centers.size());
+
+    Eigen::Matrix3f C = Eigen::Matrix3f::Zero();
+    for(const auto &c : centers)
+    {
+        const Eigen::Vector3f d = c - mean;
+        C += d * d.transpose();
+    }
+
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> es(C);
+    if(es.info() != Eigen::Success) return false;
+    a_unit = es.eigenvectors().col(2).normalized();
+    return true;
+}
+
+// Algebraic circle fit in 2D (Kåsa)
+inline bool FitCircle2D_Kasa(const std::vector<Eigen::Vector2f> &pts,
+                             Eigen::Vector2f &center,
+                             float &radius,
+                             float &rmse)
+{
+    if(pts.size() < 6) return false;
+    Eigen::MatrixXf A(pts.size(), 3);
+    Eigen::VectorXf b(pts.size());
+    for(size_t i=0;i<pts.size();++i)
+    {
+        const float x = pts[i].x();
+        const float y = pts[i].y();
+        A(i,0) = x;
+        A(i,1) = y;
+        A(i,2) = 1.f;
+        b(i) = -(x*x + y*y);
+    }
+    const Eigen::Vector3f p = A.colPivHouseholderQr().solve(b);
+    const float D = p(0), E = p(1), F = p(2);
+    center = Eigen::Vector2f(-0.5f*D, -0.5f*E);
+    const float rr = (D*D + E*E)*0.25f - F;
+    if(!std::isfinite(rr) || rr <= 1e-8f) return false;
+    radius = std::sqrt(rr);
+
+    double se = 0.0;
+    for(const auto &pt : pts)
+    {
+        const float d = (pt - center).norm();
+        const float e = d - radius;
+        se += double(e)*double(e);
+    }
+    rmse = float(std::sqrt(se / std::max<size_t>(1, pts.size())));
+    return std::isfinite(radius) && std::isfinite(rmse);
+}
+
+struct PipeSection
+{
+    bool valid = false;
+    float r_est = 0.f;
+    float fit_rmse = 0.f;
+    int n = 0;
+    Eigen::Vector2f center2 = Eigen::Vector2f::Zero();
+    Eigen::Vector3f u = Eigen::Vector3f::UnitX();
+    Eigen::Vector3f v = Eigen::Vector3f::UnitY();
+    Eigen::Vector3f circle_center_w = Eigen::Vector3f::Zero();
+    std::vector<MapPoint*> mps; // MapPoints used for constraint (subset near fitted ring)
+};
+
+
+
+inline float ComputeMaxGapDegFromMps(const std::vector<MapPoint*> &mps,
+                                    const Eigen::Vector3f &center_w,
+                                    const Eigen::Vector3f &a_unit,
+                                    const Eigen::Vector3f &u,
+                                    const Eigen::Vector3f &v)
+{
+    if(mps.size() < 30) return 360.f;
+    std::vector<float> ang;
+    ang.reserve(mps.size());
+    for(MapPoint* pMP : mps)
+    {
+        if(!pMP || pMP->isBad()) continue;
+        const Eigen::Vector3f P = pMP->GetWorldPos();
+        if(!P.allFinite()) continue;
+        Eigen::Vector3f d = P - center_w;
+        d = d - a_unit * (a_unit.dot(d));
+        const float x = u.dot(d);
+        const float y = v.dot(d);
+        float a = std::atan2(y, x);
+        if(a < 0.f) a += 2.f * float(M_PI);
+        ang.push_back(a);
+    }
+    if(ang.size() < 30) return 360.f;
+    std::sort(ang.begin(), ang.end());
+    float maxGap = 0.f;
+    for(size_t i=1;i<ang.size();++i)
+        maxGap = std::max(maxGap, ang[i]-ang[i-1]);
+    maxGap = std::max(maxGap, (ang.front() + 2.f*float(M_PI)) - ang.back());
+    return maxGap * 180.f / float(M_PI);
+}
+
+inline PipeSection EstimateSectionCircleAtSlice(const Eigen::Vector3f &C,
+                                                const std::vector<KeyFrame*> &localKFs,
+                                                const Eigen::Vector3f &a_unit)
+{
+    // Same logic as EstimateSectionCircleAtKF, but the slice plane is fixed at C.
+    PipeSection out;
+    const float half_h = 0.5f * kPipeSliceThicknessM;
+
+    Eigen::Vector3f u, v;
+    OrthonormalBasisFromAxis(a_unit, u, v);
+
+    std::unordered_set<MapPoint*> seen;
+    std::vector<Eigen::Vector2f> pts2;
+    std::vector<MapPoint*> mps2;
+    pts2.reserve(1000);
+    mps2.reserve(1000);
+
+    for(KeyFrame* kf : localKFs)
+    {
+        if(!kf || kf->isBad()) continue;
+        const std::vector<MapPoint*> vMPs = kf->GetMapPointMatches();
+        for(MapPoint* pMP : vMPs)
+        {
+            if(!pMP || pMP->isBad()) continue;
+            if(pMP->Observations() < kPipeMinObs) continue;
+            if(!seen.insert(pMP).second) continue;
+
+            const Eigen::Vector3f P = pMP->GetWorldPos();
+            const float t = a_unit.dot(P - C);
+            if(std::fabs(t) > half_h) continue;
+
+            Eigen::Vector3f dp = P - C;
+            dp = dp - a_unit * (a_unit.dot(dp));
+            const float x = u.dot(dp);
+            const float y = v.dot(dp);
+            if(!std::isfinite(x) || !std::isfinite(y)) continue;
+            pts2.emplace_back(x, y);
+            mps2.push_back(pMP);
+        }
+    }
+
+    out.n = int(pts2.size());
+    if(out.n < kPipeMinSectionPts) return out;
+
+    Eigen::Vector2f c2;
+    float r = 0.f;
+    float rmse = 0.f;
+    if(!FitCircle2D_Kasa(pts2, c2, r, rmse)) return out;
+    if(r <= 1e-6f || !std::isfinite(r)) return out;
+
+    if(rmse > kPipeMaxFitRMSEAbs && rmse > kPipeMaxFitRMSERel * r) return out;
+
+    const float band = std::max(0.03f, 0.10f * r);
+    std::vector<MapPoint*> mps_keep;
+    mps_keep.reserve(mps2.size());
+    for(size_t i=0;i<pts2.size() && i<mps2.size();++i)
+    {
+        const float d = (pts2[i] - c2).norm();
+        if(std::fabs(d - r) <= band)
+            mps_keep.push_back(mps2[i]);
+    }
+    if(int(mps_keep.size()) < kPipeMinSectionPts) return out;
+
+    out.valid = true;
+    out.r_est = r;
+    out.fit_rmse = rmse;
+    out.center2 = c2;
+    out.n = int(mps_keep.size());
+    out.mps = std::move(mps_keep);
+    out.u = u;
+    out.v = v;
+    out.circle_center_w = C + u*c2.x() + v*c2.y();
+    return out;
+}
+inline PipeSection EstimateSectionCircleAtKF(KeyFrame* pKF,
+                                             const std::vector<KeyFrame*> &localKFs,
+                                             const Eigen::Vector3f &a_unit)
+{
+    PipeSection out;
+    if(!pKF) return out;
+    const Eigen::Vector3f C = pKF->GetCameraCenter();
+    const float half_h = 0.5f * kPipeSliceThicknessM;
+
+    Eigen::Vector3f u, v;
+    OrthonormalBasisFromAxis(a_unit, u, v);
+
+    std::unordered_set<MapPoint*> seen;
+    std::vector<Eigen::Vector2f> pts2;
+    std::vector<MapPoint*> mps2;
+    pts2.reserve(1000);
+    mps2.reserve(1000);
+
+    for(KeyFrame* kf : localKFs)
+    {
+        if(!kf || kf->isBad()) continue;
+        const std::vector<MapPoint*> vMPs = kf->GetMapPointMatches();
+        for(MapPoint* pMP : vMPs)
+        {
+            if(!pMP || pMP->isBad()) continue;
+            if(pMP->Observations() < kPipeMinObs) continue;
+            if(!seen.insert(pMP).second) continue;
+
+            const Eigen::Vector3f P = pMP->GetWorldPos();
+            // Slice plane is perpendicular to axis and passes through current KF center.
+            const float t = a_unit.dot(P - C);
+            if(std::fabs(t) > half_h) continue;
+
+            Eigen::Vector3f dp = P - C;
+            dp = dp - a_unit * (a_unit.dot(dp));
+            const float x = u.dot(dp);
+            const float y = v.dot(dp);
+            if(!std::isfinite(x) || !std::isfinite(y)) continue;
+            pts2.emplace_back(x, y);
+            mps2.push_back(pMP);
+        }
+    }
+
+    out.n = int(pts2.size());
+    if(out.n < kPipeMinSectionPts) return out;
+
+    Eigen::Vector2f c2;
+    float r = 0.f;
+    float rmse = 0.f;
+    if(!FitCircle2D_Kasa(pts2, c2, r, rmse)) return out;
+    if(r <= 1e-6f || !std::isfinite(r)) return out;
+
+    // Quality gate (simple)
+    if(rmse > kPipeMaxFitRMSEAbs && rmse > kPipeMaxFitRMSERel * r) return out;
+
+    // Keep only points close to the fitted ring (reduce outliers for BA constraint)
+    const float band = std::max(0.03f, 0.10f * r);
+    std::vector<MapPoint*> mps_keep;
+    mps_keep.reserve(mps2.size());
+    for(size_t i=0;i<pts2.size() && i<mps2.size();++i)
+    {
+        const float d = (pts2[i] - c2).norm();
+        if(std::fabs(d - r) <= band)
+            mps_keep.push_back(mps2[i]);
+    }
+    if(int(mps_keep.size()) < kPipeMinSectionPts) return out;
+
+    out.valid = true;
+    out.r_est = r;
+    out.fit_rmse = rmse;
+    out.center2 = c2;
+    out.n = int(mps_keep.size());
+    out.mps = std::move(mps_keep);
+    out.u = u;
+    out.v = v;
+    out.circle_center_w = C + u*c2.x() + v*c2.y();
+    return out;
+}
+
+} // anonymous namespace
 
 LocalMapping::LocalMapping(System* pSys, Atlas *pAtlas, const float bMonocular, bool bInertial, const string &_strSeqName):
     mpSystem(pSys), mbMonocular(bMonocular), mbInertial(bInertial), mbResetRequested(false), mbResetRequestedActiveMap(false), mbFinishRequested(false), mbFinished(true), mpAtlas(pAtlas), bInitializing(false),
@@ -151,7 +792,238 @@ void LocalMapping::Run()
                     }
                     else
                     {
+                        
+                                                // --------------------
+                        // Pipe / tunnel radius constraint for BA (monocular only, non-inertial)
+                        // Pre-BA: fit cross-section circle -> r_est (UI only).
+                        // Post-BA: refit at the SAME slice plane -> r_ba (used for drawing).
+                        // Before enabling constraint we gate the pre-BA fit by:
+                        //   1) axis similarity to last accepted axis (cos>=0.90)
+                        //   2) radius within [0.9, 1.1]*r_ref
+                        //   3) angular coverage: max gap <= 315 deg (covered arc > 45 deg)
+                        // --------------------
+                        bool bPipeConstraintEnabled = false;
+                        bool bPipeHasContext = false;
+                        PipeOverlayState pipeOst;
+                        Eigen::Vector3f pipeSliceRefPre = Eigen::Vector3f::Zero();
+                        std::vector<KeyFrame*> pipeLocalKFs;
+                        Eigen::Vector3f pipeAxisUnit = Eigen::Vector3f::Zero();
+
+                        if(mbMonocular && !mbInertial)
+                        {
+                            Map* pMapPipe = mpCurrentKeyFrame->GetMap();
+                            PipeScaleState &pst = GetPipeState(pMapPipe);
+
+                            // Local KFs: current + top covisible
+                            pipeLocalKFs.reserve(kPipeAxisKFCount+1);
+                            pipeLocalKFs.push_back(mpCurrentKeyFrame);
+                            const std::vector<KeyFrame*> cov = mpCurrentKeyFrame->GetVectorCovisibleKeyFrames();
+                            for(size_t i=0; i<cov.size() && int(pipeLocalKFs.size())<kPipeAxisKFCount+1; ++i)
+                                pipeLocalKFs.push_back(cov[i]);
+
+                            // Fit axis direction
+                            if(FitAxisFromLocalMapPointsCylinderDir(pipeLocalKFs, pipeAxisUnit) || FitAxisFromKeyFrameCentersPCA(pipeLocalKFs, pipeAxisUnit))
+                            {
+                                pipeSliceRefPre = mpCurrentKeyFrame->GetCameraCenter();
+                                PipeSection sec_pre = EstimateSectionCircleAtSlice(pipeSliceRefPre, pipeLocalKFs, pipeAxisUnit);
+
+                                // Prepare overlay (pre-BA)
+                                PipeOverlayState ost;
+                                ost.kf_id = mpCurrentKeyFrame->mnId;
+                                ost.a_unit = pipeAxisUnit;
+                                ost.slice_ref = pipeSliceRefPre;
+                                ost.u = sec_pre.u;
+                                ost.v = sec_pre.v;
+                                ost.circle_center = sec_pre.circle_center_w;
+                                ost.r_ref = pst.r_ref;
+                                ost.r_est = sec_pre.r_est;
+                                ost.r_ba = 0.f;
+                                ost.circle_center_ba = Eigen::Vector3f::Zero();
+                                ost.s_applied = 1.f;
+                                ost.slice_points = sec_pre.n;
+                                ost.fit_rmse = sec_pre.fit_rmse;
+                                ost.slice_points_ba = 0;
+                                ost.fit_rmse_ba = 0.f;
+
+                                // Initialize reference radius (require consecutive stable fits)
+                                if(sec_pre.valid && !pst.initialized)
+                                {
+                                    if(sec_pre.n >= kPipeMinSectionPtsInit && std::isfinite(sec_pre.r_est) && sec_pre.r_est > 1e-6f)
+                                    {
+                                        bool ok = true;
+                                        if(pst.init_count > 0)
+                                        {
+                                            const float rprev = pst.init_r_prev;
+                                            if(rprev > 1e-6f)
+                                            {
+                                                const float rel = std::fabs(sec_pre.r_est - rprev) / rprev;
+                                                if(rel > kPipeInitRadiusRelTol) ok = false;
+                                            }
+                                            else ok = false;
+
+                                            const float c = std::fabs(pipeAxisUnit.dot(pst.init_axis_prev));
+                                            if(c < kPipeInitAxisCosTol) ok = false;
+                                        }
+
+                                        if(ok) pst.init_count++;
+                                        else pst.init_count = 1;
+
+                                        pst.init_r_prev = sec_pre.r_est;
+                                        pst.init_axis_prev = pipeAxisUnit;
+
+                                        if(kPipeDebugLogs)
+                                            std::cout << "[PipeScale] init-cand: KF=" << mpCurrentKeyFrame->mnId
+                                                      << " r=" << sec_pre.r_est
+                                                      << " pts=" << sec_pre.n
+                                                      << " rmse=" << sec_pre.fit_rmse
+                                                      << " streak=" << pst.init_count
+                                                      << std::endl;
+
+                                        if(pst.init_count >= kPipeInitConsecutive)
+                                        {
+                                            pst.initialized = true;
+                                            pst.r_ref = sec_pre.r_est;
+                                            pst.r_last_good = sec_pre.r_est;
+                                            pst.has_last_good_axis = true;
+                                            pst.last_good_axis = pipeAxisUnit;
+                                            pst.init_count = 0;
+
+                                            if(kPipeDebugLogs)
+                                                std::cout << "[PipeScale] init: KF=" << mpCurrentKeyFrame->mnId
+                                                          << " r_ref=" << pst.r_ref
+                                                          << " pts=" << sec_pre.n
+                                                          << " rmse=" << sec_pre.fit_rmse
+                                                          << std::endl;
+                                        }
+                                    }
+                                }
+
+                                // Gate for enabling constraint
+                                // Gate for enabling constraint
+                                float axisCos = 0.f;
+                                float maxGapDeg = 360.f;
+                                bool gate = false;
+
+                                // 这三个原来在 if 里面是 const bool，现在提到外面，方便日志输出
+                                bool passAxis = false;
+                                bool passR = false;
+                                bool passCov = false;
+
+                                if(sec_pre.valid && pst.initialized)
+                                {
+                                    const Eigen::Vector3f a_ref = (pst.has_last_good_axis ? pst.last_good_axis : pipeAxisUnit);
+                                    axisCos = std::fabs(pipeAxisUnit.dot(a_ref));
+                                    passAxis = (axisCos >= 0.90f);
+
+                                    passR = (sec_pre.r_est >= 0.90f*pst.r_ref) && (sec_pre.r_est <= 1.10f*pst.r_ref);
+
+                                    maxGapDeg = ComputeMaxGapDegFromMps(sec_pre.mps, sec_pre.circle_center_w, pipeAxisUnit, sec_pre.u, sec_pre.v);
+                                    passCov = (maxGapDeg <= 315.0f);
+
+                                    gate = passAxis && passR && passCov;
+                                }
+
+                                // ---- 在这里加一行“总览日志”（不管过不过都打印一次） ----
+                                std::cout << "[PipeGate] KF=" << mpCurrentKeyFrame->mnId
+                                        << " secValid=" << (sec_pre.valid ? 1 : 0)
+                                        << " refInit=" << (pst.initialized ? 1 : 0)
+                                        << " n_pre=" << sec_pre.n
+                                        << " rmse=" << sec_pre.fit_rmse
+                                        << " r_ref=" << pst.r_ref
+                                        << " r_pre=" << sec_pre.r_est
+                                        << " axisCos=" << axisCos << " passAxis=" << (passAxis?1:0)
+                                        << " maxGapDeg=" << maxGapDeg << " passCov=" << (passCov?1:0)
+                                        << " passR=" << (passR?1:0)
+                                        << " gate=" << (gate?1:0)
+                                        << std::endl;
+
+
+                                // Push pre-BA overlay (r_est only)
+                                if(sec_pre.valid)
+                                {
+                                    PipeOverlayBuffer::Instance().Set(ost);
+                                    pipeOst = ost;
+                                    bPipeHasContext = true;
+                                }
+                                else
+                                {
+                                    PipeOverlayBuffer::Instance().Invalidate();
+                                }
+
+                                if(gate && !sec_pre.mps.empty())
+                                {
+                                    const float sigma = 0.02f * pst.r_ref;
+
+                                    std::cout << "[Pipe] enable constraint"
+                                            << " KF=" << mpCurrentKeyFrame->mnId
+                                            << " sigma=" << sigma
+                                            << " pts=" << sec_pre.mps.size()
+                                            << std::endl;
+
+                                    ORB_SLAM3::SetPipeBAConstraint(sec_pre.circle_center_w, pipeAxisUnit, pst.r_ref, sec_pre.mps, sigma);
+                                    bPipeConstraintEnabled = true;
+
+                                    pst.has_last_good_axis = true;
+                                    pst.last_good_axis = pipeAxisUnit;
+                                    pst.r_last_good = sec_pre.r_est;
+                                }
+                                else
+                                {
+                                    std::cout << "[Pipe] DISABLE constraint"
+                                            << " KF=" << mpCurrentKeyFrame->mnId
+                                            << " gate=" << (gate?1:0)
+                                            << " mpsEmpty=" << (sec_pre.mps.empty()?1:0)
+                                            << std::endl;
+                                }
+
+                                // Minimal log (pre-BA)
+                                static std::ofstream ofsAxis;
+                                static bool axisFileInited = false;
+                                if(!axisFileInited)
+                                {
+                                    ofsAxis.open("pipe_axis_kf.csv", std::ios::out);
+                                    ofsAxis << "kf_id,ax,ay,az,r_ref,r_pre,rmse_pre,n_pre,axis_cos,max_gap_deg,gate,ref_inited\n";
+                                    axisFileInited = true;
+                                }
+                                ofsAxis << mpCurrentKeyFrame->mnId << ","
+                                        << pipeAxisUnit.x() << "," << pipeAxisUnit.y() << "," << pipeAxisUnit.z() << ","
+                                        << pst.r_ref << "," << sec_pre.r_est << ","
+                                        << sec_pre.fit_rmse << "," << sec_pre.n << ","
+                                        << axisCos << "," << maxGapDeg << ","
+                                        << (gate ? 1 : 0) << "," << (pst.initialized ? 1 : 0) << "\n";
+}
+                        }
                         Optimizer::LocalBundleAdjustment(mpCurrentKeyFrame,&mbAbortBA, mpCurrentKeyFrame->GetMap(),num_FixedKF_BA,num_OptKF_BA,num_MPs_BA,num_edges_BA);
+                        if(bPipeConstraintEnabled) ORB_SLAM3::ClearPipeBAConstraint();
+
+                        // Post-BA refit at the same slice plane (for drawing)
+                        if(bPipeHasContext)
+                        {
+                            PipeSection sec_ba = EstimateSectionCircleAtSlice(pipeSliceRefPre, pipeLocalKFs, pipeAxisUnit);
+                            if(sec_ba.valid)
+                            {
+                                pipeOst.r_ba = sec_ba.r_est;
+                                pipeOst.circle_center_ba = sec_ba.circle_center_w;
+                                pipeOst.slice_points_ba = sec_ba.n;
+                                pipeOst.fit_rmse_ba = sec_ba.fit_rmse;
+
+                                // Use BA-post circle for drawing
+                                pipeOst.u = sec_ba.u;
+                                pipeOst.v = sec_ba.v;
+                                pipeOst.circle_center = sec_ba.circle_center_w;
+                                pipeOst.slice_points = sec_ba.n;
+                                pipeOst.fit_rmse = sec_ba.fit_rmse;
+
+                                PipeOverlayBuffer::Instance().Set(pipeOst);
+                            }
+                            else
+                            {
+                                // Keep pre-BA overlay (r_ba stays 0), so UI still shows r_est
+                                PipeOverlayBuffer::Instance().Set(pipeOst);
+                            }
+                        }
+
+
                         b_doneLBA = true;
                     }
 
@@ -185,7 +1057,6 @@ void LocalMapping::Run()
                     else
                         InitializeIMU(1e2, 1e5, true);
                 }
-
 
                 // Check redundant local Keyframes
                 KeyFrameCulling();
@@ -1119,6 +1990,9 @@ void LocalMapping::ResetIfRequested()
 
             mIdxInit=0;
 
+            // Pipe scale state (debug/scale correction)
+            ResetPipeStateAll();
+
             cout << "LM: End reseting Local Mapping..." << endl;
         }
 
@@ -1136,6 +2010,9 @@ void LocalMapping::ResetIfRequested()
 
             mbResetRequested = false;
             mbResetRequestedActiveMap = false;
+
+            // Pipe scale state (debug/scale correction)
+            ResetPipeStateAll();
             cout << "LM: End reseting Local Mapping..." << endl;
         }
     }

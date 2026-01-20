@@ -33,11 +33,15 @@
 #include "Thirdparty/g2o/g2o/solvers/linear_solver_eigen.h"
 #include "Thirdparty/g2o/g2o/types/types_six_dof_expmap.h"
 #include "Thirdparty/g2o/g2o/core/robust_kernel_impl.h"
+#include "Thirdparty/g2o/g2o/core/base_unary_edge.h"
+#include "Thirdparty/g2o/g2o/core/base_binary_edge.h"
 #include "Thirdparty/g2o/g2o/solvers/linear_solver_dense.h"
 #include "G2oTypes.h"
 #include "Converter.h"
 
 #include<mutex>
+#include <unordered_set>
+#include <unordered_map>
 
 #include "OptimizableTypes.h"
 
@@ -49,6 +53,172 @@ bool sortByVal(const pair<MapPoint*, int> &a, const pair<MapPoint*, int> &b)
     return (a.second < b.second);
 }
 
+
+
+namespace
+{
+// --------------------
+// Pipe radius soft-constraint (monocular): dist(point, axis) ~= r_ref
+// LocalMapping sets a per-call global payload before invoking LocalBundleAdjustment.
+// --------------------
+struct PipeBAData
+{
+    std::mutex m;
+    bool valid = false;
+    Eigen::Vector3f center_w = Eigen::Vector3f::Zero();
+    Eigen::Vector3f axis_unit = Eigen::Vector3f::UnitZ();
+    float r_ref = 0.f;
+    float sigma_r = 0.05f;
+    std::vector<MapPoint*> mps;
+};
+
+PipeBAData g_pipeBA;
+
+} // anonymous
+
+void SetPipeBAConstraint(const Eigen::Vector3f& center_w, const Eigen::Vector3f& axis_unit, float r_ref,
+                         const std::vector<MapPoint*>& mps, float sigma_r)
+{
+    std::lock_guard<std::mutex> lk(g_pipeBA.m);
+    g_pipeBA.valid = true;
+    g_pipeBA.center_w = center_w;
+    g_pipeBA.axis_unit = axis_unit;
+    g_pipeBA.r_ref = r_ref;
+    g_pipeBA.sigma_r = sigma_r;
+    g_pipeBA.mps = mps;
+}
+
+void ClearPipeBAConstraint()
+{
+    std::lock_guard<std::mutex> lk(g_pipeBA.m);
+    g_pipeBA.valid = false;
+    g_pipeBA.mps.clear();
+}
+
+namespace
+{
+class EdgePipeRadiusPoint : public g2o::BaseUnaryEdge<1, double, g2o::VertexSBAPointXYZ>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    EdgePipeRadiusPoint() = default;
+    EdgePipeRadiusPoint(const Eigen::Vector3d& center_w, const Eigen::Vector3d& axis_unit, double r_ref)
+        : mCenter(center_w), mAxis(axis_unit), mRref(r_ref)
+    {
+        mAxis.normalize();
+        mProj = Eigen::Matrix3d::Identity() - mAxis*mAxis.transpose();
+    }
+
+    void computeError() override
+    {
+        const g2o::VertexSBAPointXYZ* v = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        const Eigen::Vector3d Pw = v->estimate();
+        const Eigen::Vector3d q = mProj*(Pw - mCenter);
+        const double d = q.norm();
+        _error[0] = d - mRref;
+    }
+
+    void linearizeOplus() override
+    {
+        const g2o::VertexSBAPointXYZ* v = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        const Eigen::Vector3d Pw = v->estimate();
+        const Eigen::Vector3d q = mProj*(Pw - mCenter);
+        const double d = q.norm();
+        if(d < 1e-12)
+        {
+            _jacobianOplusXi.setZero();
+            return;
+        }
+        const Eigen::RowVector3d dq_dP = (q.transpose()/d) * mProj;
+        _jacobianOplusXi(0,0) = dq_dP(0);
+        _jacobianOplusXi(0,1) = dq_dP(1);
+        _jacobianOplusXi(0,2) = dq_dP(2);
+    }
+
+    bool read(std::istream&) override { return false; }
+    bool write(std::ostream&) const override { return false; }
+
+private:
+    Eigen::Vector3d mCenter = Eigen::Vector3d::Zero();
+    Eigen::Vector3d mAxis = Eigen::Vector3d::UnitZ();
+    Eigen::Matrix3d mProj = Eigen::Matrix3d::Identity();
+    double mRref = 0.0;
+};
+
+// Binary edge (Pose + Point): enforce dist( axis_c , (Tcw * Pw) ) ~= r_ref
+// The pipe axis/center are stored as a *fixed measurement in the KeyFrame camera frame* (subscript _c).
+// This makes the residual depend on the pose vertex, so BA can adjust both pose and points.
+class EdgePipeRadiusPosePoint : public g2o::BaseBinaryEdge<1, double, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    EdgePipeRadiusPosePoint() = default;
+    EdgePipeRadiusPosePoint(const Eigen::Vector3d& center_c, const Eigen::Vector3d& axis_c_unit, double r_ref)
+        : mCenterC(center_c), mAxisC(axis_c_unit), mRref(r_ref)
+    {
+        mAxisC.normalize();
+        mProj = Eigen::Matrix3d::Identity() - mAxisC*mAxisC.transpose();
+    }
+
+    void computeError() override
+    {
+        const auto* vP  = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        const auto* vSE = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
+
+        const Eigen::Vector3d Pw = vP->estimate();
+        const g2o::SE3Quat Tcw(vSE->estimate());
+        const Eigen::Vector3d Pc = Tcw.map(Pw);
+
+        const Eigen::Vector3d q = mProj*(Pc - mCenterC);
+        const double d = q.norm();
+        _error[0] = d - mRref;
+    }
+
+    void linearizeOplus() override
+    {
+        const auto* vP  = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        const auto* vSE = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
+
+        const Eigen::Vector3d Pw = vP->estimate();
+        const g2o::SE3Quat Tcw(vSE->estimate());
+        const Eigen::Vector3d Pc = Tcw.map(Pw);
+
+        const Eigen::Vector3d q = mProj*(Pc - mCenterC);
+        const double d = q.norm();
+        if(d < 1e-12)
+        {
+            _jacobianOplusXi.setZero();
+            _jacobianOplusXj.setZero();
+            return;
+        }
+
+        // de/dPc : 1x3
+        const Eigen::RowVector3d de_dPc = (q.transpose()/d) * mProj;
+
+        // point jacobian: de/dPw = de/dPc * Rcw
+        _jacobianOplusXi = de_dPc * Tcw.rotation().toRotationMatrix();
+
+        // pose jacobian: de/dse3, using the same SE3 derivative convention as ORB-SLAM reprojection edges
+        const double x = Pc[0], y = Pc[1], z = Pc[2];
+        Eigen::Matrix<double,3,6> SE3deriv;
+        SE3deriv << 0.0,  z,  -y, 1.0, 0.0, 0.0,
+                   -z , 0.0,  x, 0.0, 1.0, 0.0,
+                    y , -x , 0.0, 0.0, 0.0, 1.0;
+
+        _jacobianOplusXj = de_dPc * SE3deriv; // 1x6
+    }
+
+    bool read(std::istream&) override { return false; }
+    bool write(std::ostream&) const override { return false; }
+
+private:
+    Eigen::Vector3d mCenterC = Eigen::Vector3d::Zero();
+    Eigen::Vector3d mAxisC   = Eigen::Vector3d::UnitZ();
+    Eigen::Matrix3d mProj    = Eigen::Matrix3d::Identity();
+    double mRref             = 0.0;
+};
+
+} // anonymous
 void Optimizer::GlobalBundleAdjustemnt(Map* pMap, int nIterations, bool* pbStopFlag, const unsigned long nLoopKF, const bool bRobust)
 {
     vector<KeyFrame*> vpKFs = pMap->GetAllKeyFrames();
@@ -1178,6 +1348,27 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
     }
     num_fixedKF = lFixedCameras.size() + num_fixedKF;
 
+    // ---- Pipe radius soft-constraint payload (monocular) ----
+    bool usePipeRadiusConstraint = false;
+    std::unordered_set<MapPoint*> pipeMPSet;
+    Eigen::Vector3d pipeCenter = Eigen::Vector3d::Zero();
+    Eigen::Vector3d pipeAxis = Eigen::Vector3d::UnitZ();
+    double pipeRref = 0.0;
+    double pipeSigma = 0.05;
+    {
+        std::lock_guard<std::mutex> lk(g_pipeBA.m);
+        if(g_pipeBA.valid && !g_pipeBA.mps.empty() && g_pipeBA.r_ref > 1e-6f && g_pipeBA.sigma_r > 1e-6f)
+        {
+            usePipeRadiusConstraint = true;
+            pipeCenter = g_pipeBA.center_w.cast<double>();
+            pipeAxis   = g_pipeBA.axis_unit.cast<double>();
+            pipeRref   = double(g_pipeBA.r_ref);
+            pipeSigma  = double(g_pipeBA.sigma_r);
+            pipeMPSet.reserve(g_pipeBA.mps.size()*2);
+            for(MapPoint* p : g_pipeBA.mps) if(p) pipeMPSet.insert(p);
+        }
+    }
+
 
     if(num_fixedKF == 0)
     {
@@ -1276,8 +1467,34 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
     const float thHuberStereo = sqrt(7.815);
 
     int nPoints = 0;
-
     int nEdges = 0;
+
+    // ---- Pipe debug counters (LocalBA) ----
+    int nPipeEdges = 0;
+    std::vector<EdgePipeRadiusPosePoint*> vpPipeEdges;
+    if(usePipeRadiusConstraint) vpPipeEdges.reserve(pipeMPSet.size());
+
+    // Pipe measurement expressed in the *current KF camera frame* (fixed during optimization)
+    // so that the pipe residual depends on the pose vertex.
+    Eigen::Vector3d pipeCenter_c = Eigen::Vector3d::Zero();
+    Eigen::Vector3d pipeAxis_c   = Eigen::Vector3d::UnitZ();
+    g2o::VertexSE3Expmap* vSE3PipeKF = nullptr;
+    if(usePipeRadiusConstraint)
+    {
+        vSE3PipeKF = static_cast<g2o::VertexSE3Expmap*>(optimizer.vertex(pKF->mnId));
+        if(vSE3PipeKF)
+        {
+            const g2o::SE3Quat Tcw0 = vSE3PipeKF->estimate();
+            pipeCenter_c = Tcw0.map(pipeCenter);
+            pipeAxis_c   = Tcw0.rotation().toRotationMatrix() * pipeAxis;
+            if(pipeAxis_c.norm() > 1e-12) pipeAxis_c.normalize();
+        }
+        else
+        {
+            // Should not happen (pKF is always in local set), but keep safety.
+            usePipeRadiusConstraint = false;
+        }
+    }
 
     for(list<MapPoint*>::iterator lit=lLocalMapPoints.begin(), lend=lLocalMapPoints.end(); lit!=lend; lit++)
     {
@@ -1289,6 +1506,27 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
         vPoint->setMarginalized(true);
         optimizer.addVertex(vPoint);
         nPoints++;
+
+        // Pipe radius prior (binary edge pose+point): dist(axis_c, Tcw*Pw) ~= r_ref
+        if(usePipeRadiusConstraint && pipeMPSet.find(pMP) != pipeMPSet.end())
+        {
+            EdgePipeRadiusPosePoint* ep = new EdgePipeRadiusPosePoint(pipeCenter_c, pipeAxis_c, pipeRref);
+            ep->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+            ep->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(vSE3PipeKF));
+
+            Eigen::Matrix<double,1,1> Info;
+            Info(0,0) = 1.0 / (pipeSigma*pipeSigma);
+            ep->setInformation(Info);
+
+            g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+            rk->setDelta( (0.1f * pipeRref) / pipeSigma );
+            ep->setRobustKernel(rk);
+
+            optimizer.addEdge(ep);
+            nEdges++;
+            vpPipeEdges.push_back(ep);
+            nPipeEdges++;
+        }
 
         const map<KeyFrame*,tuple<int,int>> observations = pMP->GetObservations();
 
@@ -1407,8 +1645,37 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
         if(*pbStopFlag)
             return;
 
+    // ---- Pipe debug (LocalBA) ----
+    auto MeanAbsPipeError = [&](const std::vector<EdgePipeRadiusPosePoint*>& edges)->double
+    {
+        if(edges.empty()) return 0.0;
+        double s = 0.0;
+        for(auto* e : edges)
+        {
+            e->computeError();
+            s += std::fabs(e->error()(0));
+        }
+        return s / (double)edges.size();
+    };
+
+    if(usePipeRadiusConstraint)
+    {
+        std::cout << "[PipeBA] edges=" << nPipeEdges
+                  << " r_ref=" << pipeRref
+                  << " sigma=" << pipeSigma
+                  << " delta=" << (0.10*pipeRref)
+                  << " mean|e|_pre=" << MeanAbsPipeError(vpPipeEdges)
+                  << std::endl;
+    }
+
     optimizer.initializeOptimization();
     optimizer.optimize(10);
+
+    if(usePipeRadiusConstraint)
+    {
+        std::cout << "[PipeBA] mean|e|_post=" << MeanAbsPipeError(vpPipeEdges)
+                  << std::endl;
+    }
 
     vector<pair<KeyFrame*,MapPoint*> > vToErase;
     vToErase.reserve(vpEdgesMono.size()+vpEdgesBody.size()+vpEdgesStereo.size());
@@ -3640,6 +3907,7 @@ void Optimizer::LocalBundleAdjustment(KeyFrame* pMainKF,vector<KeyFrame*> vpAdju
 
         const map<KeyFrame*,tuple<int,int>> observations = pMPi->GetObservations();
         int nEdges = 0;
+
         //SET EDGES
         for(map<KeyFrame*,tuple<int,int>>::const_iterator mit=observations.begin(); mit!=observations.end(); mit++)
         {
@@ -5539,9 +5807,6 @@ void Optimizer::OptimizeEssentialGraph4DoF(Map* pMap, KeyFrame* pLoopKF, KeyFram
     }
 
     optimizer.initializeOptimization();
-    optimizer.computeActiveErrors();
-    optimizer.optimize(20);
-
     unique_lock<mutex> lock(pMap->mMutexMapUpdate);
 
     // SE3 Pose Recovering. Sim3:[sR t;0 1] -> SE3:[R t/s;0 1]

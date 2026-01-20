@@ -17,6 +17,8 @@
 */
 
 #include "MapDrawer.h"
+#include "PipeOverlay.h"
+#include <cmath>
 #include "MapPoint.h"
 #include "KeyFrame.h"
 #include <pangolin/pangolin.h>
@@ -24,6 +26,86 @@
 
 namespace ORB_SLAM3
 {
+
+namespace {
+static inline void OrthonormalBasisFromAxis(const Eigen::Vector3f &a_unit,
+                                            Eigen::Vector3f &u, Eigen::Vector3f &v)
+{
+    Eigen::Vector3f tmp = (std::fabs(a_unit.z()) < 0.9f) ? Eigen::Vector3f::UnitZ() : Eigen::Vector3f::UnitY();
+    u = a_unit.cross(tmp);
+    float nu = u.norm();
+    if(nu < 1e-6f) { tmp = Eigen::Vector3f::UnitX(); u = a_unit.cross(tmp); nu = u.norm(); }
+    u /= std::max(nu, 1e-6f);
+    v = a_unit.cross(u);
+}
+
+static inline float DistToCircleInSlicePlane(const Eigen::Vector3f &P,
+                                             const Eigen::Vector3f &a_unit,
+                                             const Eigen::Vector3f &center)
+{
+    // distance from P to the circle center, measured in the slice plane
+    Eigen::Vector3f d = P - center;
+    d = d - a_unit * (a_unit.dot(d));
+    return d.norm();
+}
+
+static inline void DrawPipeOverlay3D(const std::vector<ORB_SLAM3::MapPoint*> &vpMPs)
+{
+    ORB_SLAM3::PipeOverlayState st;
+    if(!ORB_SLAM3::PipeOverlayBuffer::Instance().Get(st) || !st.valid)
+        return;
+
+    const Eigen::Vector3f a = st.a_unit.normalized();
+    const Eigen::Vector3f C  = st.slice_ref;
+
+    // Draw ONLY the post-BA fitted circle (r_ba). Pre-BA r_est is for UI comparison.
+    const float r = (st.r_ba > 1e-6f) ? st.r_ba : 0.f;
+    if(r <= 1e-6f) return;
+
+    // Cross-section circle center comes from LocalMapping slice-plane circle fit.
+    // Cross-section circle center for drawing (post-BA).
+    const Eigen::Vector3f center = (st.circle_center_ba.norm() > 1e-9f) ? st.circle_center_ba : st.circle_center;
+    Eigen::Vector3f u = st.u;
+    Eigen::Vector3f v = st.v;
+    // Fallback if basis is degenerate
+    if(u.norm() < 1e-6f || v.norm() < 1e-6f) OrthonormalBasisFromAxis(a, u, v);
+
+    // Green reference circle
+    glLineWidth(3.0f);
+    glColor3f(0.0f, 1.0f, 0.0f);
+    glBegin(GL_LINE_LOOP);
+    const int kSeg = 64;
+    const float kPi = 3.14159265358979323846f;
+    for(int i=0;i<kSeg;i++){
+        float th = 2.0f*kPi*float(i)/float(kSeg);
+        Eigen::Vector3f P = center + r*(std::cos(th)*u + std::sin(th)*v);
+        glVertex3f(P.x(), P.y(), P.z());
+    }
+    glEnd();
+
+    // Blue points near the circle in the slice
+    const float slice_h = 0.5f;                 // should match LocalMapping slice thickness (tune if needed)
+    const float band = std::max(0.03f, 0.10f*r); // 3cm or 10% radius
+
+    glPointSize(3.0f);
+    glColor3f(0.0f, 0.0f, 1.0f);
+    glBegin(GL_POINTS);
+    int nBlue=0;
+    for(auto* pMP: vpMPs){
+        if(!pMP || pMP->isBad()) continue;
+        Eigen::Vector3f Pw = pMP->GetWorldPos();
+        float t = a.dot(Pw - C);
+        if(std::fabs(t) > 0.5f*slice_h) continue;
+        float d = DistToCircleInSlicePlane(Pw, a, center);
+        if(std::fabs(d - r) > band) continue;
+        glVertex3f(Pw.x(), Pw.y(), Pw.z());
+        if(++nBlue > 2000) break;
+    }
+    glEnd();
+}
+} // anonymous
+
+
 
 
 MapDrawer::MapDrawer(Atlas* pAtlas, const string &strSettingPath, Settings* settings):mpAtlas(pAtlas)
@@ -173,7 +255,11 @@ void MapDrawer::DrawMapPoints()
     }
 
     glEnd();
+
+    // Pipe debug overlay (3D)
+    DrawPipeOverlay3D(vpMPs);
 }
+
 
 void MapDrawer::DrawKeyFrames(const bool bDrawKF, const bool bDrawGraph, const bool bDrawInertialGraph, const bool bDrawOptLba)
 {

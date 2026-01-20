@@ -18,6 +18,7 @@
 
 
 #include "Viewer.h"
+#include "PipeOverlay.h"
 #include <pangolin/pangolin.h>
 
 #include <mutex>
@@ -184,6 +185,14 @@ void Viewer::Run()
     pangolin::Var<bool> menuShowInertialGraph("menu.Show Inertial Graph",true,true);
     pangolin::Var<bool> menuLocalizationMode("menu.Localization Mode",false,true);
     pangolin::Var<bool> menuReset("menu.Reset",false,false);
+
+// --- Pipe scale debug (updated from LocalMapping overlay) ---
+pangolin::Var<float> menuPipeRRef("menu.Pipe_r_ref", 0.0f, false);
+pangolin::Var<float> menuPipeREst("menu.Pipe_r_est", 0.0f, false);
+pangolin::Var<float> menuPipeRBA("menu.Pipe_r_ba", 0.0f, false);
+pangolin::Var<float> menuPipeScale("menu.Pipe_s", 1.0f, false);
+pangolin::Var<float> menuPipeFitRMSE("menu.Pipe_rmse", 0.0f, false);
+pangolin::Var<int>   menuPipeSlicePts("menu.Pipe_slice_pts", 0, false);
     pangolin::Var<bool> menuStop("menu.Stop",false,false);
     pangolin::Var<bool> menuStepByStep("menu.Step By Step",false,true);  // false, true
     pangolin::Var<bool> menuStep("menu.Step",false,false);
@@ -224,6 +233,29 @@ void Viewer::Run()
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         mpMapDrawer->GetCurrentOpenGLCameraMatrix(Twc,Ow);
+
+// Update pipe debug vars from overlay (no re-estimation here)
+{
+    PipeOverlayState pst;
+    if(PipeOverlayBuffer::Instance().Get(pst) && pst.valid)
+    {
+        menuPipeRRef = pst.r_ref;
+        menuPipeREst = pst.r_est;
+        menuPipeRBA = pst.r_ba;
+        menuPipeScale = pst.s_applied;
+        menuPipeFitRMSE = pst.fit_rmse;
+        menuPipeSlicePts = pst.slice_points;
+    }
+    else
+    {
+        menuPipeRRef = 0.0f;
+        menuPipeREst = 0.0f;
+        menuPipeRBA = 0.0f;
+        menuPipeScale = 1.0f;
+        menuPipeFitRMSE = 0.0f;
+        menuPipeSlicePts = 0;
+    }
+}
 
         if(mbStopTrack)
         {
