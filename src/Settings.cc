@@ -27,6 +27,8 @@
 #include <opencv2/core/eigen.hpp>
 
 #include <iostream>
+// For std::abs used in readParameter<bool>
+#include <cmath>
 
 using namespace std;
 
@@ -77,6 +79,36 @@ namespace ORB_SLAM3 {
         else{
             found = true;
             return node.operator int();
+        }
+    }
+
+    template<>
+    bool Settings::readParameter<bool>(cv::FileStorage& fSettings, const std::string& name, bool& found, const bool required){
+        cv::FileNode node = fSettings[name];
+        if(node.empty()){
+            if(required){
+                std::cerr << name << " required parameter does not exist, aborting..." << std::endl;
+                exit(-1);
+            }
+            else{
+                std::cerr << name << " optional parameter does not exist..." << std::endl;
+                found = false;
+                return false;
+            }
+        }
+        // OpenCV FileStorage does not have a dedicated boolean node type.
+        // Accept 0/1 integers, or real values that can be cast to bool.
+        else if(node.isInt()){
+            found = true;
+            return (node.operator int()) != 0;
+        }
+        else if(node.isReal()){
+            found = true;
+            return std::abs(node.real()) > 0.0;
+        }
+        else{
+            std::cerr << name << " parameter must be a boolean (0/1), aborting..." << std::endl;
+            exit(-1);
         }
     }
 
@@ -480,6 +512,18 @@ namespace ORB_SLAM3 {
         bool found;
 
         thFarPoints_ = readParameter<float>(fSettings,"System.thFarPoints",found,false);
+
+        // --------------------
+        // ArUco-based scale recovery (monocular)
+        // --------------------
+        arucoEnable_ = readParameter<bool>(fSettings,"Aruco.Enable",found,false);
+        if(!found) arucoEnable_ = false;
+
+        arucoWidth_ = readParameter<float>(fSettings,"Aruco.Width",found,false);
+        if(!found) arucoWidth_ = 0.0f;
+
+        arucoID_ = readParameter<string>(fSettings,"Aruco.ID",found,false);
+        if(!found) arucoID_.clear();
     }
 
     void Settings::precomputeRectificationMaps() {
@@ -632,6 +676,13 @@ namespace ORB_SLAM3 {
         output << "\t-ORB number of scales: " << settings.nLevels_ << endl;
         output << "\t-Initial FAST threshold: " << settings.initThFAST_ << endl;
         output << "\t-Min FAST threshold: " << settings.minThFAST_ << endl;
+
+        // Optional ArUco parameters
+        output << "\t-Aruco enabled: " << (settings.arucoEnable_ ? "true" : "false") << endl;
+        if(settings.arucoEnable_){
+            output << "\t-Aruco width (m): " << settings.arucoWidth_ << endl;
+            output << "\t-Aruco dictionary-id: " << settings.arucoID_ << endl;
+        }
 
         return output;
     }

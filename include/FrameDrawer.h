@@ -49,6 +49,8 @@ public:
     // Draw last processed frame.
     cv::Mat DrawFrame(float imageScale=1.f);
     cv::Mat DrawRightFrame(float imageScale=1.f);
+    std::vector<int> mvArucoIds;
+    std::vector<std::vector<cv::Point2f>> mvArucoCorners;
 
     bool both;
 

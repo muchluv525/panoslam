@@ -1518,9 +1518,9 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
             Info(0,0) = 1.0 / (pipeSigma*pipeSigma);
             ep->setInformation(Info);
 
-            g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-            rk->setDelta( (0.1f * pipeRref) / pipeSigma );
-            ep->setRobustKernel(rk);
+            // g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+            // rk->setDelta( (0.2f * pipeRref) / pipeSigma );
+            // ep->setRobustKernel(rk);
 
             optimizer.addEdge(ep);
             nEdges++;

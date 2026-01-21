@@ -22,6 +22,10 @@
 #include <opencv2/core/core.hpp>
 #include <opencv2/highgui/highgui.hpp>
 
+#include <opencv2/imgproc/imgproc.hpp>
+
+#include <cmath>
+
 #include<mutex>
 
 namespace ORB_SLAM3
@@ -55,6 +59,10 @@ cv::Mat FrameDrawer::DrawFrame(float imageScale)
     map<long unsigned int, cv::Point2f> mProjectPoints;
     map<long unsigned int, cv::Point2f> mMatchedInImage;
 
+    // ArUco (for visualization)
+    vector<int> vArucoIds;
+    vector<vector<cv::Point2f>> vArucoCorners;
+
     cv::Scalar standardColor(0,255,0);
     cv::Scalar odometryColor(255,0,0);
 
@@ -66,6 +74,10 @@ cv::Mat FrameDrawer::DrawFrame(float imageScale)
             mState=Tracking::NO_IMAGES_YET;
 
         mIm.copyTo(im);
+
+        // ArUco copy
+        vArucoIds = mvArucoIds;
+        vArucoCorners = mvArucoCorners;
 
         if(mState==Tracking::NOT_INITIALIZED)
         {
@@ -192,6 +204,40 @@ cv::Mat FrameDrawer::DrawFrame(float imageScale)
                     mnTrackedVO++;
                 }
             }
+        }
+    }
+
+    // --------------------------
+    // Draw detected ArUco markers (filtered by config in Tracking)
+    // --------------------------
+    if(!vArucoIds.empty() && vArucoIds.size() == vArucoCorners.size())
+    {
+        const int thickness = 2;
+        for(size_t k=0; k<vArucoIds.size(); ++k)
+        {
+            const vector<cv::Point2f> &c = vArucoCorners[k];
+            if(c.size() != 4) continue;
+
+            std::vector<cv::Point> pts;
+            pts.reserve(4);
+            for(int i=0;i<4;i++)
+            {
+                cv::Point2f p = c[i];
+                if(imageScale != 1.f) p /= imageScale;
+                pts.emplace_back((int)std::lround(p.x), (int)std::lround(p.y));
+            }
+
+            // border
+            const cv::Scalar color(0,255,255);
+            for(int i=0;i<4;i++)
+            {
+                cv::line(im, pts[i], pts[(i+1)%4], color, thickness);
+            }
+
+            // id label
+            std::stringstream ss;
+            ss << "Aruco:" << vArucoIds[k];
+            cv::putText(im, ss.str(), pts[0] + cv::Point(5,-5), cv::FONT_HERSHEY_PLAIN, 1.2, color, 2, 8);
         }
     }
 
@@ -371,6 +417,10 @@ void FrameDrawer::Update(Tracking *pTracker)
 {
     unique_lock<mutex> lock(mMutex);
     pTracker->mImGray.copyTo(mIm);
+
+    // ArUco visualization data
+    mvArucoIds = pTracker->mvArucoIds;
+    mvArucoCorners = pTracker->mvArucoCorners;
     mvCurrentKeys=pTracker->mCurrentFrame.mvKeys;
     mThDepth = pTracker->mCurrentFrame.mThDepth;
     mvCurrentDepth = pTracker->mCurrentFrame.mvDepth;

@@ -34,11 +34,82 @@
 #include <mutex>
 #include <chrono>
 
+#include <opencv2/aruco.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+
 
 using namespace std;
 
 namespace ORB_SLAM3
 {
+
+
+namespace
+{
+static inline std::string ToUpperCopy(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (unsigned char)std::toupper(c); });
+    return s;
+}
+
+// Parse string like: "6x6_1000-20" or "DICT_6X6_1000-20"
+static inline bool ParseArucoIdString(const std::string &idStr, std::string &dictNameOut, int &markerIdOut)
+{
+    dictNameOut.clear();
+    markerIdOut = -1;
+    if(idStr.empty()) return false;
+    const size_t pos = idStr.rfind('-');
+    if(pos == std::string::npos || pos==0 || pos+1>=idStr.size()) return false;
+    dictNameOut = idStr.substr(0,pos);
+    try { markerIdOut = std::stoi(idStr.substr(pos+1)); }
+    catch(...) { return false; }
+
+    while(!dictNameOut.empty() && std::isspace((unsigned char)dictNameOut.front())) dictNameOut.erase(dictNameOut.begin());
+    while(!dictNameOut.empty() && std::isspace((unsigned char)dictNameOut.back())) dictNameOut.pop_back();
+
+    return markerIdOut >= 0 && !dictNameOut.empty();
+}
+
+static inline int ArucoDictFromName(const std::string &dictName)
+{
+    std::string s = ToUpperCopy(dictName);
+    if(s.rfind("DICT_",0)==0) s = s.substr(5);
+
+    using cv::aruco::PREDEFINED_DICTIONARY_NAME;
+    if(s=="4X4_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_50;
+    if(s=="4X4_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_100;
+    if(s=="4X4_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_250;
+    if(s=="4X4_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_1000;
+
+    if(s=="5X5_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_50;
+    if(s=="5X5_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_100;
+    if(s=="5X5_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_250;
+    if(s=="5X5_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_1000;
+
+    if(s=="6X6_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_50;
+    if(s=="6X6_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_100;
+    if(s=="6X6_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_250;
+    if(s=="6X6_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_1000;
+
+    if(s=="7X7_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_50;
+    if(s=="7X7_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_100;
+    if(s=="7X7_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_250;
+    if(s=="7X7_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_1000;
+
+    if(s=="ARUCO_ORIGINAL" || s=="ORIGINAL") return (int)PREDEFINED_DICTIONARY_NAME::DICT_ARUCO_ORIGINAL;
+
+    if(s=="APRILTAG_16H5") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_16h5;
+    if(s=="APRILTAG_25H9") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_25h9;
+    if(s=="APRILTAG_36H10") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_36h10;
+    if(s=="APRILTAG_36H11") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_36h11;
+
+    return -1;
+}
+
+} // anonymous namespace
 
 
 Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer, MapDrawer *pMapDrawer, Atlas *pAtlas, KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq):
@@ -67,6 +138,9 @@ Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer,
         {
             std::cout << "*Error with the ORB parameters in the config file*" << std::endl;
         }
+
+        // Load optional ArUco parameters (for scale recovery & visualization)
+        ParseArucoParamFile(fSettings);
 
         bool b_parse_imu = true;
         if(sensor==System::IMU_MONOCULAR || sensor==System::IMU_STEREO || sensor==System::IMU_RGBD)
@@ -614,6 +688,44 @@ void Tracking::newParameterLoader(Settings *settings) {
     mpImuCalib = new IMU::Calib(Tbc,Ng*sf,Na*sf,Ngw/sf,Naw/sf);
 
     mpImuPreintegratedFromLastKF = new IMU::Preintegrated(IMU::Bias(),*mpImuCalib);
+
+    // --------------------------
+    // ArUco parameters (optional)
+    // --------------------------
+    mbArucoEnable = false;
+    mArucoWidth = 0.0f;
+    mArucoIdString.clear();
+    mArucoDictEnum = -1;
+    mArucoMarkerId = -1;
+    mvArucoIds.clear();
+    mvArucoCorners.clear();
+
+    // NOTE: You must add these getters in Settings.h:
+    //   bool ArucoEnabled() const; float ArucoWidth() const; const std::string& ArucoID() const;
+    mbArucoEnable = settings->ArucoEnabled();
+    mArucoWidth = settings->ArucoWidth();
+    mArucoIdString = settings->ArucoID();
+
+    if(mbArucoEnable)
+    {
+        std::string dictName;
+        int markerId = -1;
+        if(ParseArucoIdString(mArucoIdString, dictName, markerId))
+        {
+            mArucoDictEnum = ArucoDictFromName(dictName);
+            mArucoMarkerId = markerId;
+            if(mArucoDictEnum < 0)
+            {
+                std::cerr << "[Aruco] Unknown dictionary name in Aruco.ID: '" << dictName << "' (Aruco.ID='" << mArucoIdString << "')" << std::endl;
+                mbArucoEnable = false;
+            }
+        }
+        else
+        {
+            std::cerr << "[Aruco] Failed to parse Aruco.ID (expected like '6x6_1000-20'), got: '" << mArucoIdString << "'" << std::endl;
+            mbArucoEnable = false;
+        }
+    }
 }
 
 bool Tracking::ParseCamParamFile(cv::FileStorage &fSettings)
@@ -1444,6 +1556,109 @@ void Tracking::SetStepByStep(bool bSet)
     bStepByStep = bSet;
 }
 
+
+// --------------------------
+// ArUco parameter parser (FileStorage mode)
+// --------------------------
+bool Tracking::ParseArucoParamFile(cv::FileStorage &fSettings)
+{
+    mbArucoEnable = false;
+    mArucoWidth = 0.0f;
+    mArucoIdString.clear();
+    mArucoDictEnum = -1;
+    mArucoMarkerId = -1;
+    mvArucoIds.clear();
+    mvArucoCorners.clear();
+
+    try
+    {
+        cv::FileNode en = fSettings["Aruco.Enable"];
+        if(!en.empty())
+        {
+            // Accept 0/1 ints or real values
+            double v = (double)en;
+            mbArucoEnable = (std::abs(v) > 0.5);
+        }
+
+        cv::FileNode w = fSettings["Aruco.Width"];
+        if(!w.empty() && (w.isReal() || w.isInt()))
+        {
+            mArucoWidth = (float)w.real();
+        }
+
+        cv::FileNode idn = fSettings["Aruco.ID"];
+        if(!idn.empty())
+        {
+            mArucoIdString = (std::string)idn;
+        }
+    }
+    catch(...)
+    {
+        // keep defaults
+    }
+
+    if(!mbArucoEnable)
+        return true;
+
+    std::string dictName;
+    int markerId = -1;
+    if(!ParseArucoIdString(mArucoIdString, dictName, markerId))
+    {
+        std::cerr << "[Aruco] Failed to parse Aruco.ID (expected like '6x6_1000-20'), got: '" << mArucoIdString << "'" << std::endl;
+        mbArucoEnable = false;
+        return false;
+    }
+
+    mArucoDictEnum = ArucoDictFromName(dictName);
+    mArucoMarkerId = markerId;
+    if(mArucoDictEnum < 0)
+    {
+        std::cerr << "[Aruco] Unknown dictionary name in Aruco.ID: '" << dictName << "' (Aruco.ID='" << mArucoIdString << "')" << std::endl;
+        mbArucoEnable = false;
+        return false;
+    }
+
+    return true;
+}
+
+// --------------------------
+// ArUco detection (for visualization now; later for scale)
+// --------------------------
+void Tracking::DetectArucoInImage(const cv::Mat &imGray)
+{
+    mvArucoIds.clear();
+    mvArucoCorners.clear();
+
+    if(!mbArucoEnable)
+        return;
+
+    if(mArucoDictEnum < 0 || mArucoMarkerId < 0)
+        return;
+
+    if(imGray.empty())
+        return;
+
+    cv::Ptr<cv::aruco::Dictionary> dict = cv::aruco::getPredefinedDictionary((cv::aruco::PREDEFINED_DICTIONARY_NAME)mArucoDictEnum);
+    cv::Ptr<cv::aruco::DetectorParameters> params = cv::aruco::DetectorParameters::create();
+
+    std::vector<int> ids;
+    std::vector<std::vector<cv::Point2f>> corners;
+    cv::aruco::detectMarkers(imGray, dict, corners, ids, params);
+
+    if(ids.empty())
+        return;
+
+    // keep only the configured marker id
+    for(size_t i=0; i<ids.size(); ++i)
+    {
+        if(ids[i] == mArucoMarkerId)
+        {
+            mvArucoIds.push_back(ids[i]);
+            mvArucoCorners.push_back(corners[i]);
+        }
+    }
+}
+
 bool Tracking::GetStepByStep()
 {
     return bStepByStep;
@@ -1537,6 +1752,9 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
             cvtColor(mImGray,mImGray,cv::COLOR_BGRA2GRAY);
     }
 
+    // ArUco detection for visualization
+    DetectArucoInImage(mImGray);
+
     if((fabs(mDepthMapFactor-1.0f)>1e-5) || imDepth.type()!=CV_32F)
         imDepth.convertTo(imDepth,CV_32F,mDepthMapFactor);
 
@@ -1580,6 +1798,9 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
         else
             cvtColor(mImGray,mImGray,cv::COLOR_BGRA2GRAY);
     }
+
+    // ArUco detection for visualization
+    DetectArucoInImage(mImGray);
 
     if (mSensor == System::MONOCULAR)
     {

@@ -75,7 +75,9 @@ namespace ORB_SLAM3 {
         float bf() {return bf_;}
         float b() {return b_;}
         float thDepth() {return thDepth_;}
-
+        bool ArucoEnabled() const { return arucoEnable_; }
+        float ArucoWidth() const { return arucoWidth_; }
+        const std::string& ArucoID() const { return arucoID_; }
         bool needToUndistort() {return bNeedToUndistort_;}
 
         cv::Size newImSize() {return newImSize_;}
@@ -143,6 +145,9 @@ namespace ORB_SLAM3 {
                 return (T) node;
             }
         }
+        bool arucoEnable_ = false;
+        float arucoWidth_ = 0.0f;
+        std::string arucoID_;
 
         void readCamera1(cv::FileStorage& fSettings);
         void readCamera2(cv::FileStorage& fSettings);

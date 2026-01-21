@@ -133,6 +133,20 @@ public:
 
     // Input sensor
     int mSensor;
+    // ArUco (for scale recovery & visualization)
+    bool mbArucoEnable = false;
+    float mArucoWidth = 0.0f;
+    std::string mArucoIdString;
+    int mArucoDictEnum = -1;
+    int mArucoMarkerId = -1;
+
+    // For visualization (FrameDrawer reads these)
+    std::vector<int> mvArucoIds;
+    std::vector<std::vector<cv::Point2f>> mvArucoCorners;
+
+    // Helpers
+    bool ParseArucoParamFile(cv::FileStorage &fSettings);
+    void DetectArucoInImage(const cv::Mat &imGray);
 
     // Current Frame
     Frame mCurrentFrame;
