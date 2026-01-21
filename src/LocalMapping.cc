@@ -908,7 +908,7 @@ void LocalMapping::Run()
                                 bool passAxis = false;
                                 bool passR = false;
                                 bool passCov = false;
-
+                                // Gata条件参数
                                 if(sec_pre.valid && pst.initialized)
                                 {
                                     const Eigen::Vector3f a_ref = (pst.has_last_good_axis ? pst.last_good_axis : pipeAxisUnit);
@@ -918,7 +918,7 @@ void LocalMapping::Run()
                                     passR = (sec_pre.r_est >= 0.90f*pst.r_ref) && (sec_pre.r_est <= 1.10f*pst.r_ref);
 
                                     maxGapDeg = ComputeMaxGapDegFromMps(sec_pre.mps, sec_pre.circle_center_w, pipeAxisUnit, sec_pre.u, sec_pre.v);
-                                    passCov = (maxGapDeg <= 315.0f);
+                                    passCov = (maxGapDeg <= 180.0f);
 
                                     gate = passAxis && passR && passCov;
                                 }
