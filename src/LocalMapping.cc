@@ -908,12 +908,12 @@ void LocalMapping::Run()
                                 bool passAxis = false;
                                 bool passR = false;
                                 bool passCov = false;
-                                // Gata条件参数
+                                // GatE条件参数
                                 if(sec_pre.valid && pst.initialized)
                                 {
                                     const Eigen::Vector3f a_ref = (pst.has_last_good_axis ? pst.last_good_axis : pipeAxisUnit);
                                     axisCos = std::fabs(pipeAxisUnit.dot(a_ref));
-                                    passAxis = (axisCos >= 0.90f);
+                                    passAxis = (axisCos >= 0.50f);
 
                                     passR = (sec_pre.r_est >= 0.90f*pst.r_ref) && (sec_pre.r_est <= 1.10f*pst.r_ref);
 

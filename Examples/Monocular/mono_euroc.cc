@@ -183,6 +183,8 @@ int main(int argc, char **argv)
         }
 
     }
+    std::cout << "Finished. Press ENTER to exit..." << std::endl;
+    std::cin.get();
     // Stop all threads
     SLAM.Shutdown();
 

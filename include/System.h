@@ -26,6 +26,8 @@
 #include<stdlib.h>
 #include<string>
 #include<thread>
+#include <mutex>
+#include <vector>
 #include<opencv2/core/core.hpp>
 
 #include "Tracking.h"
@@ -134,6 +136,38 @@ public:
     // Reset the system (clear Atlas or the active map)
     void Reset();
     void ResetActiveMap();
+    struct ArucoKFRecord
+    {
+        unsigned long kf_id;
+        double timestamp;
+        std::string image_path;  // 可留着，没用也不影响
+        cv::Mat gray;            // 新增：缓存灰度图
+    };
+
+    std::mutex mMutexArucoKF;
+    std::vector<ArucoKFRecord> mvArucoKFRecords;
+    // Cached ArUco config for scale recovery (works even when Settings v1.0 is not used)
+    bool mbArucoScaleEnable = false;
+    float mArucoWidthM = 0.0f;
+    std::string mArucoIdStr;
+    int mArucoMarkerId = -1;
+    int mArucoDictEnum = 0; // cv::aruco::PREDEFINED_DICTIONARY_NAME value (set in System.cc)
+    void RegisterArucoKeyFrame(unsigned long kf_id,
+                            double ts,
+                            const std::string& img,
+                            const cv::Mat& gray);
+
+    bool RecoverScaleFromArucoAndApply();
+    bool ApplyScaleToAtlas(double scale);
+
+#include <unordered_map>
+
+    bool EstimateScaleFromSingleArucoEdge01_ORB(
+    const std::vector<KeyFrame*>& kfs,
+    const std::unordered_map<unsigned long, cv::Mat>& kfgray,
+    int aruco_id,
+    double real_edge_length,
+    double& out_scale) const;
 
     // All threads will be requested to finish.
     // It waits until all threads have finished.

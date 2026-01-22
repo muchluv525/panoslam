@@ -20,6 +20,14 @@
 
 #include "System.h"
 #include "Converter.h"
+#include <opencv2/aruco.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <Eigen/Dense>
+#include <unordered_map>
+#include <unordered_set>
+#include <chrono>
+#include <algorithm>
+#include <cctype>
 #include <thread>
 #include <pangolin/pangolin.h>
 #include <iomanip>
@@ -35,6 +43,294 @@
 
 namespace ORB_SLAM3
 {
+
+namespace
+{
+static inline double Rad2Deg(double r) { return r * 180.0 / M_PI; }
+
+static bool TriangulateLeastSquares(
+    const std::vector<Eigen::Vector3d>& rays,
+    const std::vector<Eigen::Vector3d>& centers,
+    Eigen::Vector3d& X)
+{
+    const size_t n = rays.size();
+    if(n < 2) return false;
+
+    Eigen::MatrixXd A(3 * n, 3);
+    Eigen::VectorXd b(3 * n);
+    for(size_t i = 0; i < n; ++i)
+    {
+        const Eigen::Vector3d& r = rays[i];
+        Eigen::Matrix3d R = Eigen::Matrix3d::Identity() - r * r.transpose();
+        A.block<3,3>(3 * i, 0) = R;
+        b.segment<3>(3 * i) = R * centers[i];
+    }
+
+    X = A.jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(b);
+    return X.allFinite();
+}
+
+static double RayAngularErrorDeg(const Eigen::Vector3d& ray,
+                                 const Eigen::Vector3d& C,
+                                 const Eigen::Vector3d& X)
+{
+    Eigen::Vector3d v = X - C;
+    const double nv = v.norm();
+    if(nv < 1e-12) return 1e9;
+    v /= nv;
+
+    double c = v.dot(ray);
+    if(c >  1.0) c =  1.0;
+    if(c < -1.0) c = -1.0;
+
+    return Rad2Deg(std::acos(c));
+}
+
+static double MaxParallaxDeg(const std::vector<Eigen::Vector3d>& rays,
+                             const std::vector<int>& idxs)
+{
+    double max_deg = 0.0;
+    for(size_t a = 0; a < idxs.size(); ++a)
+    {
+        for(size_t b = a + 1; b < idxs.size(); ++b)
+        {
+            const int ia = idxs[a];
+            const int ib = idxs[b];
+            double c = rays[ia].dot(rays[ib]);
+            if(c >  1.0) c =  1.0;
+            if(c < -1.0) c = -1.0;
+            double deg = Rad2Deg(std::acos(c));
+            if(deg > max_deg) max_deg = deg;
+        }
+    }
+    return max_deg;
+}
+
+static bool TriangulateRobustStrict(
+    const std::vector<Eigen::Vector3d>& rays,
+    const std::vector<Eigen::Vector3d>& centers,
+    Eigen::Vector3d& X_best,
+    std::vector<int>* out_inliers,
+    int ransac_iters,
+    double inlier_ang_deg,
+    double min_parallax_deg,
+    int min_inliers)
+{
+    const int N = (int)rays.size();
+    if(N < 2) return false;
+
+    auto cheirality_ok = [&](int i, const Eigen::Vector3d& X)->bool
+    {
+        Eigen::Vector3d dir = X - centers[i];
+        return dir.dot(rays[i]) > 0.0;
+    };
+
+    std::mt19937 rng(0x1234567);
+    std::uniform_int_distribution<int> uni(0, N - 1);
+
+    std::vector<int> best_inliers;
+    Eigen::Vector3d best_X(0,0,0);
+
+    for(int it = 0; it < ransac_iters; ++it)
+    {
+        int i = uni(rng);
+        int j = uni(rng);
+        if(i == j) continue;
+
+        // Parallax gate (two-sample)
+        double c = rays[i].dot(rays[j]);
+        if(c >  1.0) c =  1.0;
+        if(c < -1.0) c = -1.0;
+        double para = Rad2Deg(std::acos(c));
+        if(para < min_parallax_deg) continue;
+
+        // Hypothesis from 2 obs
+        Eigen::Vector3d X;
+        {
+            std::vector<Eigen::Vector3d> r2{rays[i], rays[j]};
+            std::vector<Eigen::Vector3d> c2{centers[i], centers[j]};
+            if(!TriangulateLeastSquares(r2, c2, X)) continue;
+        }
+        if(!cheirality_ok(i, X) || !cheirality_ok(j, X)) continue;
+
+        std::vector<int> inliers;
+        inliers.reserve(N);
+        for(int k = 0; k < N; ++k)
+        {
+            if(!cheirality_ok(k, X)) continue;
+            const double ang = RayAngularErrorDeg(rays[k], centers[k], X);
+            if(ang <= inlier_ang_deg)
+                inliers.push_back(k);
+        }
+
+        if(inliers.size() > best_inliers.size())
+        {
+            best_inliers.swap(inliers);
+            best_X = X;
+        }
+    }
+
+    if((int)best_inliers.size() < std::max(2, min_inliers))
+        return false;
+
+    // Inlier parallax check
+    const double max_para = MaxParallaxDeg(rays, best_inliers);
+    if(max_para < min_parallax_deg)
+        return false;
+
+    // Refine with all inliers
+    {
+        std::vector<Eigen::Vector3d> r_in, c_in;
+        r_in.reserve(best_inliers.size());
+        c_in.reserve(best_inliers.size());
+        for(int idx : best_inliers)
+        {
+            r_in.push_back(rays[idx]);
+            c_in.push_back(centers[idx]);
+        }
+        if(!TriangulateLeastSquares(r_in, c_in, X_best))
+            return false;
+    }
+
+    // Final re-check inliers after refine
+    std::vector<int> final_in;
+    final_in.reserve(best_inliers.size());
+    for(int idx : best_inliers)
+    {
+        if(!cheirality_ok(idx, X_best)) continue;
+        const double ang = RayAngularErrorDeg(rays[idx], centers[idx], X_best);
+        if(ang <= inlier_ang_deg)
+            final_in.push_back(idx);
+    }
+
+    if((int)final_in.size() < std::max(2, min_inliers))
+        return false;
+
+    if(out_inliers) *out_inliers = std::move(final_in);
+    return true;
+}
+
+static double MeanAngularErrorDeg(const std::vector<Eigen::Vector3d>& rays,
+                                  const std::vector<Eigen::Vector3d>& centers,
+                                  const Eigen::Vector3d& X,
+                                  const std::vector<int>& inliers)
+{
+    if(inliers.empty()) return 1e9;
+    double sum = 0.0;
+    for(int idx : inliers)
+        sum += RayAngularErrorDeg(rays[idx], centers[idx], X);
+    return sum / (double)inliers.size();
+}
+} // anonymous namespace
+namespace
+{
+static inline std::string ToUpperCopy(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c){ return (unsigned char)std::toupper(c); });
+    return s;
+}
+
+// Parse string like: "6x6_1000-20" or "DICT_6X6_1000-20"
+static inline bool ParseArucoIdString(const std::string &idStr, std::string &dictNameOut, int &markerIdOut)
+{
+    dictNameOut.clear();
+    markerIdOut = -1;
+    if(idStr.empty()) return false;
+    const size_t pos = idStr.rfind('-');
+    if(pos == std::string::npos || pos==0 || pos+1>=idStr.size()) return false;
+    dictNameOut = idStr.substr(0,pos);
+    try { markerIdOut = std::stoi(idStr.substr(pos+1)); }
+    catch(...) { return false; }
+
+    while(!dictNameOut.empty() && std::isspace((unsigned char)dictNameOut.front())) dictNameOut.erase(dictNameOut.begin());
+    while(!dictNameOut.empty() && std::isspace((unsigned char)dictNameOut.back())) dictNameOut.pop_back();
+
+    return markerIdOut >= 0 && !dictNameOut.empty();
+}
+
+static inline int ArucoDictFromName(const std::string &dictName)
+{
+    std::string s = ToUpperCopy(dictName);
+    if(s.rfind("DICT_",0)==0) s = s.substr(5);
+
+    using cv::aruco::PREDEFINED_DICTIONARY_NAME;
+    if(s=="4X4_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_50;
+    if(s=="4X4_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_100;
+    if(s=="4X4_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_250;
+    if(s=="4X4_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_4X4_1000;
+
+    if(s=="5X5_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_50;
+    if(s=="5X5_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_100;
+    if(s=="5X5_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_250;
+    if(s=="5X5_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_5X5_1000;
+
+    if(s=="6X6_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_50;
+    if(s=="6X6_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_100;
+    if(s=="6X6_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_250;
+    if(s=="6X6_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_6X6_1000;
+
+    if(s=="7X7_50") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_50;
+    if(s=="7X7_100") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_100;
+    if(s=="7X7_250") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_250;
+    if(s=="7X7_1000") return (int)PREDEFINED_DICTIONARY_NAME::DICT_7X7_1000;
+
+    if(s=="ARUCO_ORIGINAL" || s=="ORIGINAL") return (int)PREDEFINED_DICTIONARY_NAME::DICT_ARUCO_ORIGINAL;
+
+    if(s=="APRILTAG_16H5") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_16h5;
+    if(s=="APRILTAG_25H9") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_25h9;
+    if(s=="APRILTAG_36H10") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_36h10;
+    if(s=="APRILTAG_36H11") return (int)PREDEFINED_DICTIONARY_NAME::DICT_APRILTAG_36h11;
+
+    return -1;
+}
+
+static inline Eigen::Vector3d PixelToRayPinhole(double x, double y, double fx, double fy, double cx, double cy)
+{
+    Eigen::Vector3d ray((x - cx) / fx, (y - cy) / fy, 1.0);
+    ray.normalize();
+    return ray;
+}
+
+// Keep identical behavior to your external project: return true before reprojection-error check.
+static inline bool TriangulateRobust(
+    const std::vector<Eigen::Vector3d>& rays,
+    const std::vector<Eigen::Vector3d>& centers,
+    Eigen::Vector3d& point3D,
+    double min_angle_deg = 1,
+    double max_reproj_error = 4.0)
+{
+    const size_t n = rays.size();
+    if (n < 2) return false;
+
+    Eigen::MatrixXd A(3 * n, 3);
+    Eigen::VectorXd b(3 * n);
+    for (size_t i = 0; i < n; ++i) {
+        Eigen::Matrix3d R = Eigen::Matrix3d::Identity() - rays[i] * rays[i].transpose();
+        A.block<3, 3>((int)(3 * i), 0) = R;
+        b.segment<3>((int)(3 * i)) = R * centers[i];
+    }
+    point3D = A.jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(b);
+
+    for (size_t i = 0; i < n; ++i) {
+        Eigen::Vector3d dir = point3D - centers[i];
+        if (dir.dot(rays[i]) < 0.0) return false;
+    }
+
+    return true;
+
+    // unreachable (kept to match your external code)
+    double total = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        Eigen::Vector3d diff = (point3D - centers[i]);
+        Eigen::Vector3d proj = rays[i] * diff.dot(rays[i]);
+        total += (diff - proj).norm();
+    }
+    double avg = total / n;
+    return avg <= max_reproj_error * 0.05;
+}
+
+} // anonymous namespace
 
 Verbose::eLevel Verbose::th = Verbose::VERBOSITY_NORMAL;
 
@@ -68,6 +364,23 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
 
     //Check settings file
     cv::FileStorage fsSettings(strSettingsFile.c_str(), cv::FileStorage::READ);
+    cv::FileNode nEnable = fsSettings["Aruco.Enable"];
+    cv::FileNode nWidth  = fsSettings["Aruco.Width"];
+    cv::FileNode nID     = fsSettings["Aruco.ID"];
+
+    mbArucoScaleEnable = (!nEnable.empty() && (int)nEnable != 0);
+    mArucoWidthM       = (!nWidth.empty() ? (float)nWidth : 0.0f);
+    mArucoIdStr        = (!nID.empty() ? (std::string)nID : std::string());
+    std::string dictName;
+    int markerId = -1;
+    if(ParseArucoIdString(mArucoIdStr, dictName, markerId))
+        mArucoMarkerId = markerId;
+    else
+        mArucoMarkerId = -1;
+
+    std::cout << "[ARUCO] cache enable=" << mbArucoScaleEnable
+          << " width=" << mArucoWidthM
+          << " idStr='" << mArucoIdStr << "' id=" << mArucoMarkerId << std::endl;
     if(!fsSettings.isOpened())
     {
        cerr << "Failed to open settings file at: " << strSettingsFile << endl;
@@ -512,6 +825,375 @@ void System::ResetActiveMap()
     mbResetActiveMap = true;
 }
 
+
+// ==============================
+// ArUco-based scale recovery
+// ==============================
+// NOTE: You must add declarations + members in System.h:
+//   struct ArucoKFRecord { unsigned long kf_id; double timestamp; std::string image_path; };
+//   std::mutex mMutexArucoKF; std::vector<ArucoKFRecord> mvArucoKFRecords;
+//   std::atomic<bool> mbArucoScaleApplied{false};   // optional
+//   void RegisterArucoKeyFrame(unsigned long kf_id, double ts, const std::string& img);
+//   bool RecoverScaleFromArucoAndApply();
+//   bool ApplyScaleToAtlas(double scale);
+//   bool EstimateScaleFromSingleArucoEdge01_ORB(const std::vector<KeyFrame*>& kfs, int aruco_id, double real_edge_length, double& out_scale) const;
+
+void System::RegisterArucoKeyFrame(unsigned long kf_id, double ts, const std::string& img, const cv::Mat& gray)
+{
+    if(gray.empty())
+        return;
+
+    std::unique_lock<std::mutex> lock(mMutexArucoKF);
+
+    // Optional: avoid duplicate consecutive records for the same KF
+    if(!mvArucoKFRecords.empty() && mvArucoKFRecords.back().kf_id == kf_id)
+        return;
+
+    ArucoKFRecord r;
+    r.kf_id = kf_id;
+    r.timestamp = ts;
+    r.image_path = img;
+    r.gray = gray.clone(); // IMPORTANT: clone to own the pixels
+    mvArucoKFRecords.push_back(std::move(r));
+}
+
+bool System::EstimateScaleFromSingleArucoEdge01_ORB(
+    const std::vector<KeyFrame*>& kfs,
+    const std::unordered_map<unsigned long, cv::Mat>& kfgray,
+    int aruco_id,
+    double real_edge_length,
+    double& out_scale) const
+{
+    std::cout << "\n========== [ARUCO] EstimateScaleFromSingleArucoEdge01 ==========\n"
+              << "aruco_id         : " << aruco_id << "   (allowed: 17 or 20)\n"
+              << "edge (corner 0-1)\n"
+              << "real_edge_length : " << real_edge_length << " (m)\n";
+
+    // keep your hard rule (17/20)
+    if(!(aruco_id == 17 || aruco_id == 20))
+    {
+        std::cerr << "[ARUCO][ERROR] aruco_id must be 17 or 20\n";
+        return false;
+    }
+    if(real_edge_length <= 0.0)
+    {
+        std::cerr << "[ARUCO][ERROR] real_edge_length must be > 0\n";
+        return false;
+    }
+    if(kfs.size() < 2)
+    {
+        std::cerr << "[ARUCO][ERROR] need >=2 KeyFrames\n";
+        return false;
+    }
+
+    // Dictionary: fixed 6x6_1000 to match your ID "6x6_1000-17"
+    cv::Ptr<cv::aruco::Dictionary> dict =
+        cv::aruco::getPredefinedDictionary(cv::aruco::DICT_6X6_1000);
+    cv::Ptr<cv::aruco::DetectorParameters> params =
+        cv::aruco::DetectorParameters::create();
+
+    // Collect observations (corner0 and corner1) as (ray_w, Cw)
+    std::vector<Eigen::Vector3d> rays0, centers0;
+    std::vector<Eigen::Vector3d> rays1, centers1;
+
+    int frames_total = 0;
+    int frames_cache_ok = 0;
+    int frames_with_any = 0;
+    int frames_with_target = 0;
+
+    rays0.reserve(kfs.size());
+    rays1.reserve(kfs.size());
+    centers0.reserve(kfs.size());
+    centers1.reserve(kfs.size());
+
+    for(KeyFrame* pKF : kfs)
+    {
+        ++frames_total;
+        if(!pKF) continue;
+
+        // get cached gray by KF id
+        cv::Mat frame;
+        auto itg = kfgray.find(pKF->mnId);
+        if(itg != kfgray.end()) frame = itg->second;
+        if(frame.empty()) continue;
+        ++frames_cache_ok;
+
+        std::vector<int> ids;
+        std::vector<std::vector<cv::Point2f>> corners;
+        cv::aruco::detectMarkers(frame, dict, corners, ids, params);
+
+        if(ids.empty()) continue;
+        ++frames_with_any;
+
+        int m_idx = -1;
+        for(size_t k = 0; k < ids.size(); ++k)
+        {
+            if(ids[k] == aruco_id) { m_idx = (int)k; break; }
+        }
+        if(m_idx < 0) continue;
+        if((int)corners[m_idx].size() != 4) continue;
+        ++frames_with_target;
+
+        const cv::Point2f p0 = corners[m_idx][0];
+        const cv::Point2f p1 = corners[m_idx][1];
+
+        // Intrinsics from KeyFrame (ORB-SLAM3 stores these)
+        const double fx = (double)pKF->fx;
+        const double fy = (double)pKF->fy;
+        const double cx = (double)pKF->cx;
+        const double cy = (double)pKF->cy;
+
+        // pixel -> ray in camera frame
+        Eigen::Vector3d ray0_cam((p0.x - cx) / fx, (p0.y - cy) / fy, 1.0);
+        Eigen::Vector3d ray1_cam((p1.x - cx) / fx, (p1.y - cy) / fy, 1.0);
+        ray0_cam.normalize();
+        ray1_cam.normalize();
+
+        // pose: Tcw (world -> cam)
+        Sophus::SE3f Tcw = pKF->GetPose();
+        const Eigen::Matrix3d Rcw = Tcw.rotationMatrix().cast<double>();
+        const Eigen::Vector3d tcw = Tcw.translation().cast<double>();
+
+        // camera center in world: Cw = -Rcw^T * tcw
+        const Eigen::Vector3d Cw = -Rcw.transpose() * tcw;
+
+        // ray in world: Rwc * ray_cam
+        const Eigen::Matrix3d Rwc = Rcw.transpose();
+        Eigen::Vector3d ray0_w = (Rwc * ray0_cam).normalized();
+        Eigen::Vector3d ray1_w = (Rwc * ray1_cam).normalized();
+
+        rays0.push_back(ray0_w);
+        centers0.push_back(Cw);
+        rays1.push_back(ray1_w);
+        centers1.push_back(Cw);
+    }
+
+    std::cout << "[ARUCO] KF total=" << frames_total
+              << ", cache_ok=" << frames_cache_ok
+              << ", with_any_marker=" << frames_with_any
+              << ", with_target=" << frames_with_target
+              << "\n";
+
+    if(rays0.size() < 2 || rays1.size() < 2)
+    {
+        std::cerr << "[ARUCO][ERROR] not enough observations after detection.\n";
+        return false;
+    }
+
+    // strict triangulation parameters (tune here)
+    const int ransac_iters = 160;
+    const double inlier_ang_deg = 2.0;
+    const double min_parallax_deg = 2.0;
+    const int min_inliers = 8;
+
+    Eigen::Vector3d P0(0,0,0), P1(0,0,0);
+    std::vector<int> in0, in1;
+
+    const bool ok0 = TriangulateRobustStrict(rays0, centers0, P0, &in0,
+                                            ransac_iters, inlier_ang_deg,
+                                            min_parallax_deg, min_inliers);
+    const bool ok1 = TriangulateRobustStrict(rays1, centers1, P1, &in1,
+                                            ransac_iters, inlier_ang_deg,
+                                            min_parallax_deg, min_inliers);
+
+    if(!ok0 || !ok1)
+    {
+        std::cerr << "[ARUCO][ERROR] strict triangulation failed. ok0=" << ok0
+                  << " ok1=" << ok1 << "\n";
+        return false;
+    }
+
+    const double para0 = MaxParallaxDeg(rays0, in0);
+    const double para1 = MaxParallaxDeg(rays1, in1);
+    const double mean0 = MeanAngularErrorDeg(rays0, centers0, P0, in0);
+    const double mean1 = MeanAngularErrorDeg(rays1, centers1, P1, in1);
+
+    std::cout << "[ARUCO][TRI] corner0 inliers=" << in0.size()
+              << " maxParallaxDeg=" << para0
+              << " meanAngDeg=" << mean0
+              << "\n";
+    std::cout << "[ARUCO][TRI] corner1 inliers=" << in1.size()
+              << " maxParallaxDeg=" << para1
+              << " meanAngDeg=" << mean1
+              << "\n";
+
+    // intersection refine to make P0/P1 more consistent
+    std::unordered_set<int> set0;
+    set0.reserve(in0.size() * 2 + 1);
+    for(int idx : in0) set0.insert(idx);
+
+    std::vector<int> inter;
+    inter.reserve(std::min(in0.size(), in1.size()));
+    for(int idx : in1)
+        if(set0.count(idx)) inter.push_back(idx);
+
+    std::cout << "[ARUCO][TRI] inlier_intersection=" << inter.size() << "\n";
+
+    if(inter.size() >= 6)
+    {
+        // refine with intersection only
+        std::vector<Eigen::Vector3d> r0i, c0i, r1i, c1i;
+        r0i.reserve(inter.size());
+        c0i.reserve(inter.size());
+        r1i.reserve(inter.size());
+        c1i.reserve(inter.size());
+        for(int idx : inter)
+        {
+            r0i.push_back(rays0[idx]); c0i.push_back(centers0[idx]);
+            r1i.push_back(rays1[idx]); c1i.push_back(centers1[idx]);
+        }
+        Eigen::Vector3d P0i, P1i;
+        if(TriangulateLeastSquares(r0i, c0i, P0i) && TriangulateLeastSquares(r1i, c1i, P1i))
+        {
+            P0 = P0i;
+            P1 = P1i;
+            const double mean0i = MeanAngularErrorDeg(rays0, centers0, P0, inter);
+            const double mean1i = MeanAngularErrorDeg(rays1, centers1, P1, inter);
+            std::cout << "[ARUCO][TRI] refined_with_intersection meanAng0Deg="
+                      << mean0i << " meanAng1Deg=" << mean1i << "\n";
+        }
+    }
+
+    const double d_rec = (P0 - P1).norm();
+    if(d_rec < 1e-9)
+    {
+        std::cerr << "[ARUCO][ERROR] reconstructed edge length too small.\n";
+        return false;
+    }
+
+    out_scale = real_edge_length / d_rec;
+    std::cout << "[ARUCO] reconstructed_edge=" << d_rec
+              << " m, scale=" << out_scale << "\n";
+    std::cout << "[ARUCO][CHK] scaled_edge=" << d_rec * out_scale
+              << " (should be " << real_edge_length << ")\n";
+
+    return true;
+}
+
+bool System::ApplyScaleToAtlas(double scale)
+{
+    if(scale <= 0.0) return false;
+
+    std::vector<Map*> maps = mpAtlas->GetAllMaps();
+    for(Map* pMap : maps)
+    {
+        if(!pMap) continue;
+        // identity rotation+translation, only scale
+        pMap->ApplyScaledRotation(Sophus::SE3f(), (float)scale, false);
+    }
+    return true;
+}
+
+bool System::RecoverScaleFromArucoAndApply()
+{
+    // Only meaningful for pure-vision monocular runs
+    if(mSensor != MONOCULAR)
+    {
+        std::cerr << "[ARUCO] Sensor is not MONOCULAR. Skip scale recovery.\n";
+        return false;
+    }
+
+    // ----------------------------------------------------
+    // Use cached config (works for BOTH Settings(v1.0) and legacy %YAML:1.0)
+    // IMPORTANT: you must fill these members in System ctor:
+    //   mbArucoScaleEnable, mArucoWidthM, mArucoIdStr
+    // ----------------------------------------------------
+    const bool  enable  = mbArucoScaleEnable;
+    const float width_m = mArucoWidthM;
+    const std::string idStr = mArucoIdStr;
+
+    if(!enable)
+    {
+        std::cerr << "[ARUCO] Aruco disabled (cached). Skip scale recovery.\n";
+        return false;
+    }
+    if(width_m <= 0.0f)
+    {
+        std::cerr << "[ARUCO][ERROR] Aruco.Width <= 0 (cached).\n";
+        return false;
+    }
+    if(idStr.empty())
+    {
+        std::cerr << "[ARUCO][ERROR] Aruco.ID is empty (cached).\n";
+        return false;
+    }
+
+    // Parse ID (keep your existing parse function)
+    std::string dictName;
+    int markerId = -1;
+    if(!ParseArucoIdString(idStr, dictName, markerId))
+    {
+        std::cerr << "[ARUCO][ERROR] Failed to parse Aruco.ID: '" << idStr
+                  << "' (expected like '6x6_1000-20')\n";
+        return false;
+    }
+
+    // Collect recorded KFs (includes cached grayscale images)
+    std::vector<ArucoKFRecord> recs;
+    {
+        std::unique_lock<std::mutex> lock(mMutexArucoKF);
+        recs = mvArucoKFRecords;
+    }
+    if(recs.size() < 2)
+    {
+        std::cerr << "[ARUCO] Not enough recorded KeyFrames. Need >=2, got "
+                  << recs.size() << "\n";
+        return false;
+    }
+
+    // Build kf_id -> grayscale image cache (do NOT clone again; Mat is ref-counted)
+    std::unordered_map<unsigned long, cv::Mat> kfgray;
+    kfgray.reserve(recs.size());
+    for(const auto& r : recs)
+    {
+        if(!r.gray.empty())
+            kfgray[r.kf_id] = r.gray;
+    }
+    if(kfgray.size() < 2)
+    {
+        std::cerr << "[ARUCO] Not enough cached grayscale images. cache="
+                  << kfgray.size() << "\n";
+        return false;
+    }
+
+    // Map kf_id -> KeyFrame*
+    std::vector<KeyFrame*> allKFs = mpAtlas->GetAllKeyFrames();
+    std::unordered_map<unsigned long, KeyFrame*> id2kf;
+    id2kf.reserve(allKFs.size());
+    for(KeyFrame* kf : allKFs)
+        if(kf) id2kf[kf->mnId] = kf;
+
+    std::vector<KeyFrame*> used;
+    used.reserve(recs.size());
+    for(const auto& r : recs)
+    {
+        auto it = id2kf.find(r.kf_id);
+        if(it != id2kf.end() && it->second)
+            used.push_back(it->second);
+    }
+    if(used.size() < 2)
+    {
+        std::cerr << "[ARUCO] Recorded KF ids not found in Atlas. used="
+                  << used.size() << "\n";
+        return false;
+    }
+
+    double scale = 1.0;
+    if(!EstimateScaleFromSingleArucoEdge01_ORB(used, kfgray, markerId, (double)width_m, scale))
+    {
+        std::cerr << "[ARUCO] Scale estimation failed.\n";
+        return false;
+    }
+
+    std::cout << "[ARUCO] Applying scale to Atlas: " << scale << "\n";
+    if(!ApplyScaleToAtlas(scale))
+    {
+        std::cerr << "[ARUCO] ApplyScaleToAtlas failed.\n";
+        return false;
+    }
+    return true;
+}
+
 void System::Shutdown()
 {
     {
@@ -523,12 +1205,39 @@ void System::Shutdown()
 
     mpLocalMapper->RequestFinish();
     mpLoopCloser->RequestFinish();
-    /*if(mpViewer)
+
+    // Wait until all threads have effectively stopped (needed before scaling/saving the map)
     {
-        mpViewer->RequestFinish();
-        while(!mpViewer->isFinished())
-            usleep(5000);
-    }*/
+        int iters = 0;
+        while(!mpLocalMapper->isFinished() || !mpLoopCloser->isFinished() || mpLoopCloser->isRunningGBA())
+        {
+            if(iters % 200 == 0)
+            {
+                if(!mpLocalMapper->isFinished()) cout << "mpLocalMapper is not finished" << endl;
+                if(!mpLoopCloser->isFinished())  cout << "mpLoopCloser is not finished" << endl;
+                if(mpLoopCloser->isRunningGBA()) cout << "mpLoopCloser is running GBA" << endl;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ++iters;
+            // safety break to avoid infinite wait in abnormal cases
+            if(iters > 20000) // about 100s at 5ms
+            {
+                cout << "Shutdown: waiting too long, continue anyway..." << endl;
+                break;
+            }
+        }
+    }
+
+    // Recover monocular scale from ArUco and apply to the whole Atlas BEFORE saving
+    RecoverScaleFromArucoAndApply();
+
+    
+if(mpViewer)
+{
+    mpViewer->RequestFinish();
+    while(!mpViewer->isFinished())
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
 
     // Wait until all thread have effectively stopped
     /*while(!mpLocalMapper->isFinished() || !mpLoopCloser->isFinished() || mpLoopCloser->isRunningGBA())
@@ -542,7 +1251,7 @@ void System::Shutdown()
             cout << "break anyway..." << endl;
             break;
         }*/
-        /*usleep(5000);
+        /*std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }*/
 
     if(!mStrSaveAtlasToFile.empty())
@@ -1546,4 +2255,3 @@ string System::CalculateCheckSum(string filename, int type)
 }
 
 } //namespace ORB_SLAM
-

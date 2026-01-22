@@ -3451,6 +3451,18 @@ void Tracking::CreateNewKeyFrame()
     mpReferenceKF = pKF;
     mCurrentFrame.mpReferenceKF = pKF;
 
+
+    // --------------------------
+    // Record KeyFrames that see the configured ArUco marker (for post-run scale recovery)
+    // --------------------------
+    if(mbArucoEnable && !mvArucoIds.empty())
+    {
+        // mCurrentFrame.mImGray 必须是灰度图（你 detect aruco 用的就是它）
+        mpSystem->RegisterArucoKeyFrame(pKF->mnId, pKF->mTimeStamp,
+                                        pKF->mNameFile,
+                                        mImGray);
+    }
+
     if(mpLastKeyFrame)
     {
         pKF->mPrevKF = mpLastKeyFrame;
