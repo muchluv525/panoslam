@@ -20,8 +20,10 @@
 
 #include "CameraModels/Pinhole.h"
 #include "CameraModels/KannalaBrandt8.h"
+#include "CameraModels/Equirectangular.h"
 
 #include "System.h"
+#include "Converter.h"
 
 #include <opencv2/core/persistence.hpp>
 #include <opencv2/core/eigen.hpp>
@@ -213,6 +215,7 @@ namespace ORB_SLAM3 {
         cout << "----------------------------------" << endl;
     }
 
+    
     void Settings::readCamera1(cv::FileStorage &fSettings) {
         bool found;
 
@@ -220,6 +223,7 @@ namespace ORB_SLAM3 {
         string cameraModel = readParameter<string>(fSettings,"Camera.type",found);
 
         vector<float> vCalibration;
+
         if (cameraModel == "PinHole") {
             cameraType_ = PinHole;
 
@@ -252,7 +256,7 @@ namespace ORB_SLAM3 {
             }
 
             //Check if we need to correct distortion from the images
-            if((sensor_ == System::MONOCULAR || sensor_ == System::IMU_MONOCULAR) && vPinHoleDistorsion1_.size() != 0){
+            if((sensor_ == System::MONOCULAR || sensor_ == System::IMU_MONOCULAR) && !vPinHoleDistorsion1_.empty()){
                 bNeedToUndistort_ = true;
             }
         }
@@ -299,15 +303,41 @@ namespace ORB_SLAM3 {
                 static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea = vOverlapping;
             }
         }
+        else if(cameraModel == "Equirectangular"){
+            // NOTE: Requires adding enum value in Settings.h:
+            //   EquirectangularCam = 3
+            cameraType_ = EquirectangularCam;
+
+            // For equirectangular we use parameters [width, height]
+            int cols = readParameter<int>(fSettings,"Camera.width",found);
+            int rows = readParameter<int>(fSettings,"Camera.height",found);
+
+            vCalibration = {(float)cols, (float)rows};
+
+            calibration1_ = new Equirectangular(vCalibration);
+            originalCalib1_ = new Equirectangular(vCalibration);
+
+            // equirect does not use pinhole distortion / undistortion
+            vPinHoleDistorsion1_.clear();
+            bNeedToUndistort_ = false;
+        }
         else{
             cerr << "Error: " << cameraModel << " not known" << endl;
             exit(-1);
         }
     }
 
+    
     void Settings::readCamera2(cv::FileStorage &fSettings) {
         bool found;
         vector<float> vCalibration;
+
+        // At this stage we only support equirectangular for MONOCULAR.
+        if(cameraType_ == EquirectangularCam){
+            std::cerr << "Error: Equirectangular camera only supported for MONOCULAR at this stage." << std::endl;
+            exit(-1);
+        }
+
         if (cameraType_ == PinHole) {
             bNeedToRectify_ = true;
 
@@ -316,7 +346,6 @@ namespace ORB_SLAM3 {
             float fy = readParameter<float>(fSettings,"Camera2.fy",found);
             float cx = readParameter<float>(fSettings,"Camera2.cx",found);
             float cy = readParameter<float>(fSettings,"Camera2.cy",found);
-
 
             vCalibration = {fx, fy, cx, cy};
 
@@ -352,7 +381,6 @@ namespace ORB_SLAM3 {
             float k2 = readParameter<float>(fSettings,"Camera1.k3",found);
             float k3 = readParameter<float>(fSettings,"Camera1.k4",found);
 
-
             vCalibration = {fx,fy,cx,cy,k0,k1,k2,k3};
 
             calibration2_ = new KannalaBrandt8(vCalibration);
@@ -381,59 +409,82 @@ namespace ORB_SLAM3 {
         }
 
         thDepth_ = readParameter<float>(fSettings,"Stereo.ThDepth",found);
-
-
     }
 
+    
     void Settings::readImageInfo(cv::FileStorage &fSettings) {
         bool found;
-        //Read original and desired image dimensions
+
+        //Read original image dimensions
         int originalRows = readParameter<int>(fSettings,"Camera.height",found);
         int originalCols = readParameter<int>(fSettings,"Camera.width",found);
+
         originalImSize_.width = originalCols;
         originalImSize_.height = originalRows;
 
         newImSize_ = originalImSize_;
-        int newHeigh = readParameter<int>(fSettings,"Camera.newHeight",found,false);
+
+        // Optional resize: height
+        int newHeight = readParameter<int>(fSettings,"Camera.newHeight",found,false);
         if(found){
             bNeedToResize1_ = true;
-            newImSize_.height = newHeigh;
+            newImSize_.height = newHeight;
 
             if(!bNeedToRectify_){
-                //Update calibration
-                float scaleRowFactor = (float)newImSize_.height / (float)originalImSize_.height;
-                calibration1_->setParameter(calibration1_->getParameter(1) * scaleRowFactor, 1);
-                calibration1_->setParameter(calibration1_->getParameter(3) * scaleRowFactor, 3);
+                const float scaleRowFactor = (float)newImSize_.height / (float)originalImSize_.height;
 
+                if(cameraType_ == EquirectangularCam){
+                    // equirect: [width,height]
+                    calibration1_->setParameter(calibration1_->getParameter(1) * scaleRowFactor, 1);
+                    if((sensor_ == System::STEREO || sensor_ == System::IMU_STEREO) && cameraType_ != Rectified){
+                        calibration2_->setParameter(calibration2_->getParameter(1) * scaleRowFactor, 1);
+                    }
+                }
+                else{
+                    // pinhole / fisheye: update fy, cy
+                    calibration1_->setParameter(calibration1_->getParameter(1) * scaleRowFactor, 1);
+                    calibration1_->setParameter(calibration1_->getParameter(3) * scaleRowFactor, 3);
 
-                if((sensor_ == System::STEREO || sensor_ == System::IMU_STEREO) && cameraType_ != Rectified){
-                    calibration2_->setParameter(calibration2_->getParameter(1) * scaleRowFactor, 1);
-                    calibration2_->setParameter(calibration2_->getParameter(3) * scaleRowFactor, 3);
+                    if((sensor_ == System::STEREO || sensor_ == System::IMU_STEREO) && cameraType_ != Rectified){
+                        calibration2_->setParameter(calibration2_->getParameter(1) * scaleRowFactor, 1);
+                        calibration2_->setParameter(calibration2_->getParameter(3) * scaleRowFactor, 3);
+                    }
                 }
             }
         }
 
+        // Optional resize: width
         int newWidth = readParameter<int>(fSettings,"Camera.newWidth",found,false);
         if(found){
             bNeedToResize1_ = true;
             newImSize_.width = newWidth;
 
             if(!bNeedToRectify_){
-                //Update calibration
-                float scaleColFactor = (float)newImSize_.width /(float) originalImSize_.width;
-                calibration1_->setParameter(calibration1_->getParameter(0) * scaleColFactor, 0);
-                calibration1_->setParameter(calibration1_->getParameter(2) * scaleColFactor, 2);
+                const float scaleColFactor = (float)newImSize_.width / (float)originalImSize_.width;
 
-                if((sensor_ == System::STEREO || sensor_ == System::IMU_STEREO) && cameraType_ != Rectified){
-                    calibration2_->setParameter(calibration2_->getParameter(0) * scaleColFactor, 0);
-                    calibration2_->setParameter(calibration2_->getParameter(2) * scaleColFactor, 2);
+                if(cameraType_ == EquirectangularCam){
+                    // equirect: [width,height]
+                    calibration1_->setParameter(calibration1_->getParameter(0) * scaleColFactor, 0);
+                    if((sensor_ == System::STEREO || sensor_ == System::IMU_STEREO) && cameraType_ != Rectified){
+                        calibration2_->setParameter(calibration2_->getParameter(0) * scaleColFactor, 0);
+                    }
+                }
+                else{
+                    // pinhole / fisheye: update fx, cx
+                    calibration1_->setParameter(calibration1_->getParameter(0) * scaleColFactor, 0);
+                    calibration1_->setParameter(calibration1_->getParameter(2) * scaleColFactor, 2);
 
-                    if(cameraType_ == KannalaBrandt){
-                        static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[0] *= scaleColFactor;
-                        static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[1] *= scaleColFactor;
+                    if((sensor_ == System::STEREO || sensor_ == System::IMU_STEREO) && cameraType_ != Rectified){
+                        calibration2_->setParameter(calibration2_->getParameter(0) * scaleColFactor, 0);
+                        calibration2_->setParameter(calibration2_->getParameter(2) * scaleColFactor, 2);
 
-                        static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[0] *= scaleColFactor;
-                        static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[1] *= scaleColFactor;
+                        if(cameraType_ == KannalaBrandt){
+                            static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[0] *= scaleColFactor;
+                            static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[1] *= scaleColFactor;
+
+                            static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[0] *= scaleColFactor;
+                            static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[1] *= scaleColFactor;
+                        }
                     }
                 }
             }
@@ -574,11 +625,14 @@ namespace ORB_SLAM3 {
         output << "SLAM settings: " << endl;
 
         output << "\t-Camera 1 parameters (";
-        if(settings.cameraType_ == Settings::PinHole || settings.cameraType_ ==  Settings::Rectified){
+        if(settings.cameraType_ == Settings::PinHole || settings.cameraType_ == Settings::Rectified){
             output << "Pinhole";
         }
-        else{
+        else if(settings.cameraType_ == Settings::KannalaBrandt){
             output << "Kannala-Brandt";
+        }
+        else{
+            output << "Equirectangular";
         }
         output << ")" << ": [";
         for(size_t i = 0; i < settings.originalCalib1_->size(); i++){
@@ -587,7 +641,7 @@ namespace ORB_SLAM3 {
         output << " ]" << endl;
 
         if(!settings.vPinHoleDistorsion1_.empty()){
-            output << "\t-Camera 1 distortion parameters: [ ";
+            output << "\t-Camera 2 distortion parameters: [ ";
             for(float d : settings.vPinHoleDistorsion1_){
                 output << " " << d;
             }
@@ -596,11 +650,14 @@ namespace ORB_SLAM3 {
 
         if(settings.sensor_ == System::STEREO || settings.sensor_ == System::IMU_STEREO){
             output << "\t-Camera 2 parameters (";
-            if(settings.cameraType_ == Settings::PinHole || settings.cameraType_ ==  Settings::Rectified){
+            if(settings.cameraType_ == Settings::PinHole || settings.cameraType_ == Settings::Rectified){
                 output << "Pinhole";
             }
-            else{
+            else if(settings.cameraType_ == Settings::KannalaBrandt){
                 output << "Kannala-Brandt";
+            }
+            else{
+                output << "Equirectangular";
             }
             output << "" << ": [";
             for(size_t i = 0; i < settings.originalCalib2_->size(); i++){
@@ -686,4 +743,4 @@ namespace ORB_SLAM3 {
 
         return output;
     }
-};
+} // namespace ORB_SLAM3

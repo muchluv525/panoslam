@@ -56,7 +56,7 @@ namespace ORB_SLAM3 {
     public:
         GeometricCamera() {}
         GeometricCamera(const std::vector<float> &_vParameters) : mvParameters(_vParameters) {}
-        ~GeometricCamera() {}
+        virtual ~GeometricCamera() {}
 
         virtual cv::Point2f project(const cv::Point3f &p3D) = 0;
         virtual Eigen::Vector2d project(const Eigen::Vector3d & v3D) = 0;
@@ -94,6 +94,7 @@ namespace ORB_SLAM3 {
 
         const static unsigned int CAM_PINHOLE = 0;
         const static unsigned int CAM_FISHEYE = 1;
+        const static unsigned int CAM_EQUIRECTANGULAR = 2;  // <-- 新增：全景等距柱状相机
 
         static long unsigned int nNextId;
 
@@ -105,6 +106,5 @@ namespace ORB_SLAM3 {
         unsigned int mnType;
     };
 }
-
 
 #endif //CAMERAMODELS_GEOMETRICCAMERA_H

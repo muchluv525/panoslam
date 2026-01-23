@@ -18,7 +18,7 @@
 
 #include "Atlas.h"
 #include "Viewer.h"
-
+#include "Equirectangular.h"
 #include "GeometricCamera.h"
 #include "Pinhole.h"
 #include "KannalaBrandt8.h"
@@ -141,6 +141,20 @@ GeometricCamera* Atlas::AddCamera(GeometricCamera* pCam)
                 index_cam = i;
             }
         }
+        else if(pCam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR)
+        {
+            if(pCam_i->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR)
+            {
+                // equirect params: [width, height]
+                if(std::fabs(pCam_i->getParameter(0) - pCam->getParameter(0)) < 1e-3f &&
+                std::fabs(pCam_i->getParameter(1) - pCam->getParameter(1)) < 1e-3f)
+                {
+                    bAlreadyInMap = true;
+                    index_cam = (int)i;
+                }
+            }
+        }
+
     }
 
     if(bAlreadyInMap)

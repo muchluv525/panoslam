@@ -26,6 +26,7 @@
 #include "Optimizer.h"
 #include "Pinhole.h"
 #include "KannalaBrandt8.h"
+#include "Equirectangular.h"
 #include "MLPnPsolver.h"
 #include "GeometricTools.h"
 
@@ -615,6 +616,7 @@ void Tracking::newParameterLoader(Settings *settings) {
     }
     else{
         mDistCoef = cv::Mat::zeros(4,1,CV_32F);
+    mImageScale = 1.f; // default
     }
 
     //TODO: missing image scaling and rectification
@@ -731,6 +733,7 @@ void Tracking::newParameterLoader(Settings *settings) {
 bool Tracking::ParseCamParamFile(cv::FileStorage &fSettings)
 {
     mDistCoef = cv::Mat::zeros(4,1,CV_32F);
+    mImageScale = 1.f; // default
     cout << endl << "Camera Parameters: " << endl;
     bool b_miss_params = false;
 
@@ -1236,6 +1239,70 @@ bool Tracking::ParseCamParamFile(cv::FileStorage &fSettings)
         }
 
     }
+
+    else if(sCameraName == "Equirectangular")
+    {
+        bool b_miss_params = false;
+
+        // Image scale (optional)
+        cv::FileNode node = fSettings["Camera.imageScale"];
+        if(!node.empty() && node.isReal())
+        {
+            mImageScale = node.real();
+        }
+
+        // Required: equirectangular image size (before scaling)
+        int width = 0, height = 0;
+
+        node = fSettings["Camera.width"];
+        if(!node.empty() && node.isInt())
+        {
+            width = (int)node;
+        }
+        else
+        {
+            std::cerr << "*Camera.width parameter doesn't exist or is not an integer number*" << std::endl;
+            b_miss_params = true;
+        }
+
+        node = fSettings["Camera.height"];
+        if(!node.empty() && node.isInt())
+        {
+            height = (int)node;
+        }
+        else
+        {
+            std::cerr << "*Camera.height parameter doesn't exist or is not an integer number*" << std::endl;
+            b_miss_params = true;
+        }
+
+        if(b_miss_params)
+        {
+            return false;
+        }
+
+        // Apply image scaling to the camera model parameters so they match the scaled images
+        float w = (float)width;
+        float h = (float)height;
+        if(mImageScale != 1.f)
+        {
+            w *= mImageScale;
+            h *= mImageScale;
+        }
+
+        std::vector<float> vCamCalib{w, h};
+        mpCamera = new Equirectangular(vCamCalib);
+        mpCamera = mpAtlas->AddCamera(mpCamera);
+
+        // No distortion for equirectangular
+        mDistCoef = cv::Mat::zeros(4,1,CV_32F);
+
+        std::cout << "- Camera: Equirectangular" << std::endl;
+        std::cout << "- Image scale: " << mImageScale << std::endl;
+        std::cout << "- width: " << w << std::endl;
+        std::cout << "- height: " << h << std::endl;
+    }
+
     else
     {
         std::cerr << "*Not Supported Camera Sensor*" << std::endl;

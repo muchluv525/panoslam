@@ -44,7 +44,8 @@ namespace ORB_SLAM3 {
         enum CameraType {
             PinHole = 0,
             Rectified = 1,
-            KannalaBrandt = 2
+            KannalaBrandt = 2,
+            EquirectangularCam = 3 
         };
 
         /*
