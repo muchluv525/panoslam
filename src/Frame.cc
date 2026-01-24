@@ -30,8 +30,34 @@
 #include <include/CameraModels/Pinhole.h>
 #include <include/CameraModels/KannalaBrandt8.h>
 
+#include <cmath>
+#include <algorithm>
+
 namespace ORB_SLAM3
 {
+
+// --- Equirectangular helpers (stella_vslam-aligned design) ---
+namespace {
+inline float WrapU(float u, float width) {
+    // Map u to [0, width)
+    u = std::fmod(u, width);
+    if (u < 0.0f) u += width;
+    return u;
+}
+
+inline float WrapDeltaU(float u1, float u2, float width) {
+    // Shortest distance on a circle of circumference = width
+    float du = std::fabs(u1 - u2);
+    if (du > 0.5f * width) du = width - du;
+    return du;
+}
+
+inline int WrapGridX(int ix, int cols) {
+    ix %= cols;
+    if (ix < 0) ix += cols;
+    return ix;
+}
+} // namespace
 
 long unsigned int Frame::nNextId=0;
 bool Frame::mbInitialComputations=true;
@@ -56,7 +82,7 @@ Frame::Frame(const Frame &frame)
     :mpcpi(frame.mpcpi),mpORBvocabulary(frame.mpORBvocabulary), mpORBextractorLeft(frame.mpORBextractorLeft), mpORBextractorRight(frame.mpORBextractorRight),
      mTimeStamp(frame.mTimeStamp), mK(frame.mK.clone()), mK_(Converter::toMatrix3f(frame.mK)), mDistCoef(frame.mDistCoef.clone()),
      mbf(frame.mbf), mb(frame.mb), mThDepth(frame.mThDepth), N(frame.N), mvKeys(frame.mvKeys),
-     mvKeysRight(frame.mvKeysRight), mvKeysUn(frame.mvKeysUn), mvuRight(frame.mvuRight),
+     mvKeysRight(frame.mvKeysRight), mvKeysUn(frame.mvKeysUn), mvBearings(frame.mvBearings), mvuRight(frame.mvuRight),
      mvDepth(frame.mvDepth), mBowVec(frame.mBowVec), mFeatVec(frame.mFeatVec),
      mDescriptors(frame.mDescriptors.clone()), mDescriptorsRight(frame.mDescriptorsRight.clone()),
      mvpMapPoints(frame.mvpMapPoints), mvbOutlier(frame.mvbOutlier), mImuCalib(frame.mImuCalib), mnCloseMPs(frame.mnCloseMPs),
@@ -134,6 +160,8 @@ Frame::Frame(const cv::Mat &imLeft, const cv::Mat &imRight, const double &timeSt
         return;
 
     UndistortKeyPoints();
+
+    ComputeBearings();
 
 #ifdef REGISTER_TIMES
     std::chrono::steady_clock::time_point time_StartStereoMatches = std::chrono::steady_clock::now();
@@ -234,6 +262,8 @@ Frame::Frame(const cv::Mat &imGray, const cv::Mat &imDepth, const double &timeSt
 
     UndistortKeyPoints();
 
+    ComputeBearings();
+
     ComputeStereoFromRGBD(imDepth);
 
     mvpMapPoints = vector<MapPoint*>(N,static_cast<MapPoint*>(NULL));
@@ -321,6 +351,8 @@ Frame::Frame(const cv::Mat &imGray, const double &timeStamp, ORBextractor* extra
         return;
 
     UndistortKeyPoints();
+
+    ComputeBearings();
 
     // Set no stereo information
     mvuRight = vector<float>(N,-1);
@@ -654,66 +686,68 @@ Eigen::Vector3f Frame::inRefCoordinates(Eigen::Vector3f pCw)
     return mRcw * pCw + mtcw;
 }
 
+
 vector<size_t> Frame::GetFeaturesInArea(const float &x, const float  &y, const float  &r, const int minLevel, const int maxLevel, const bool bRight) const
 {
     vector<size_t> vIndices;
     vIndices.reserve(N);
 
+    const bool isEquirect = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+    const float imgW = (mnMaxX - mnMinX);
+
     float factorX = r;
     float factorY = r;
 
-    const int nMinCellX = max(0,(int)floor((x-mnMinX-factorX)*mfGridElementWidthInv));
-    if(nMinCellX>=FRAME_GRID_COLS)
-    {
-        return vIndices;
-    }
+    const float xq = isEquirect ? (mnMinX + WrapU(x - mnMinX, imgW)) : x;
 
-    const int nMaxCellX = min((int)FRAME_GRID_COLS-1,(int)ceil((x-mnMinX+factorX)*mfGridElementWidthInv));
-    if(nMaxCellX<0)
+    int nMinCellX, nMaxCellX;
+    if(isEquirect)
     {
-        return vIndices;
+        // Allow periodicity in x (seam wrap): do not clamp, wrap indices later
+        nMinCellX = (int)floor((xq-mnMinX-factorX)*mfGridElementWidthInv);
+        nMaxCellX = (int)ceil ((xq-mnMinX+factorX)*mfGridElementWidthInv);
+    }
+    else
+    {
+        nMinCellX = max(0,(int)floor((xq-mnMinX-factorX)*mfGridElementWidthInv));
+        if(nMinCellX>=FRAME_GRID_COLS) return vIndices;
+
+        nMaxCellX = min((int)FRAME_GRID_COLS-1,(int)ceil((xq-mnMinX+factorX)*mfGridElementWidthInv));
+        if(nMaxCellX<0) return vIndices;
     }
 
     const int nMinCellY = max(0,(int)floor((y-mnMinY-factorY)*mfGridElementHeightInv));
-    if(nMinCellY>=FRAME_GRID_ROWS)
-    {
-        return vIndices;
-    }
+    if(nMinCellY>=FRAME_GRID_ROWS) return vIndices;
 
     const int nMaxCellY = min((int)FRAME_GRID_ROWS-1,(int)ceil((y-mnMinY+factorY)*mfGridElementHeightInv));
-    if(nMaxCellY<0)
-    {
-        return vIndices;
-    }
+    if(nMaxCellY<0) return vIndices;
 
     const bool bCheckLevels = (minLevel>0) || (maxLevel>=0);
 
     for(int ix = nMinCellX; ix<=nMaxCellX; ix++)
     {
+        const int ixw = isEquirect ? WrapGridX(ix, FRAME_GRID_COLS) : ix;
         for(int iy = nMinCellY; iy<=nMaxCellY; iy++)
         {
-            const vector<size_t> vCell = (!bRight) ? mGrid[ix][iy] : mGridRight[ix][iy];
-            if(vCell.empty())
-                continue;
+            const vector<size_t> vCell = (!bRight) ? mGrid[ixw][iy] : mGridRight[ixw][iy];
+            if(vCell.empty()) continue;
 
             for(size_t j=0, jend=vCell.size(); j<jend; j++)
             {
                 const cv::KeyPoint &kpUn = (Nleft == -1) ? mvKeysUn[vCell[j]]
                                                          : (!bRight) ? mvKeys[vCell[j]]
                                                                      : mvKeysRight[vCell[j]];
+
                 if(bCheckLevels)
                 {
-                    if(kpUn.octave<minLevel)
-                        continue;
-                    if(maxLevel>=0)
-                        if(kpUn.octave>maxLevel)
-                            continue;
+                    if(kpUn.octave<minLevel) continue;
+                    if(maxLevel>=0 && kpUn.octave>maxLevel) continue;
                 }
 
-                const float distx = kpUn.pt.x-x;
-                const float disty = kpUn.pt.y-y;
+                const float distx = isEquirect ? WrapDeltaU(kpUn.pt.x, xq, imgW) : std::fabs(kpUn.pt.x - xq);
+                const float disty = std::fabs(kpUn.pt.y - y);
 
-                if(fabs(distx)<factorX && fabs(disty)<factorY)
+                if(distx<factorX && disty<factorY)
                     vIndices.push_back(vCell[j]);
             }
         }
@@ -727,12 +761,41 @@ bool Frame::PosInGrid(const cv::KeyPoint &kp, int &posX, int &posY)
     posX = round((kp.pt.x-mnMinX)*mfGridElementWidthInv);
     posY = round((kp.pt.y-mnMinY)*mfGridElementHeightInv);
 
+    const bool isEquirect = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+    if(isEquirect)
+    {
+        posX = WrapGridX(posX, FRAME_GRID_COLS);
+        if(posY<0 || posY>=FRAME_GRID_ROWS) return false;
+        return true;
+    }
+
     //Keypoint's coordinates are undistorted, which could cause to go out of the image
     if(posX<0 || posX>=FRAME_GRID_COLS || posY<0 || posY>=FRAME_GRID_ROWS)
         return false;
 
     return true;
 }
+
+void Frame::ComputeBearings()
+{
+    // Stella-vslam aligned: cache unit bearing vectors aligned with undistorted keypoints
+    if(!mpCamera || mpCamera->GetType() != GeometricCamera::CAM_EQUIRECTANGULAR || Nleft != -1)
+    {
+        mvBearings.clear();
+        return;
+    }
+
+    mvBearings.resize(N);
+    for(int i=0;i<N;i++)
+    {
+        Eigen::Vector3f b = mpCamera->unprojectEig(mvKeysUn[i].pt);
+        const float n = b.norm();
+        if(n>0.0f)
+            b /= n;
+        mvBearings[i] = b;
+    }
+}
+
 
 
 void Frame::ComputeBoW()
@@ -746,6 +809,12 @@ void Frame::ComputeBoW()
 
 void Frame::UndistortKeyPoints()
 {
+    // Stella-vslam aligned: equirectangular has no pinhole undistortion (pass-through)
+    if(mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR)
+    {
+        mvKeysUn = mvKeys;
+        return;
+    }
     if(mDistCoef.at<float>(0)==0.0)
     {
         mvKeysUn=mvKeys;
@@ -781,6 +850,15 @@ void Frame::UndistortKeyPoints()
 
 void Frame::ComputeImageBounds(const cv::Mat &imLeft)
 {
+    // Stella-vslam aligned: equirectangular image bounds are the raw image bounds
+    if(mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR)
+    {
+        mnMinX = 0.0f;
+        mnMaxX = static_cast<float>(imLeft.cols);
+        mnMinY = 0.0f;
+        mnMaxY = static_cast<float>(imLeft.rows);
+        return;
+    }
     if(mDistCoef.at<float>(0)!=0.0)
     {
         cv::Mat mat(4,2,CV_32F);
@@ -1121,6 +1199,8 @@ Frame::Frame(const cv::Mat &imLeft, const cv::Mat &imRight, const double &timeSt
 
     UndistortKeyPoints();
 
+    ComputeBearings();
+
 }
 
 void Frame::ComputeStereoFishEyeMatches() {
@@ -1189,19 +1269,37 @@ bool Frame::isInFrustumChecks(MapPoint *pMP, float viewingCosLimit, bool bRight)
     const float Pc_dist = Pc.norm();
     const float &PcZ = Pc(2);
 
-    // Check positive depth
-    if(PcZ<0.0f)
-        return false;
+    const bool isEquirect = (!bRight && mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+
+    // Stella-vslam aligned: equirectangular does NOT enforce positive depth (depth_is_positive=false)
+    if(!isEquirect)
+    {
+        // Check positive depth (pinhole/fisheye/stereo)
+        if(PcZ<0.0f)
+            return false;
+    }
 
     // Project in image and check it is not outside
     Eigen::Vector2f uv;
     if(bRight) uv = mpCamera2->project(Pc);
     else uv = mpCamera->project(Pc);
 
-    if(uv(0)<mnMinX || uv(0)>mnMaxX)
-        return false;
-    if(uv(1)<mnMinY || uv(1)>mnMaxY)
-        return false;
+    if(isEquirect)
+    {
+        // u is periodic; wrap into [mnMinX, mnMaxX)
+        const float imgW = (mnMaxX - mnMinX);
+        uv(0) = mnMinX + WrapU(uv(0) - mnMinX, imgW);
+        // v should be within bounds
+        if(uv(1)<mnMinY || uv(1)>mnMaxY)
+            return false;
+    }
+    else
+    {
+        if(uv(0)<mnMinX || uv(0)>mnMaxX)
+            return false;
+        if(uv(1)<mnMinY || uv(1)>mnMaxY)
+            return false;
+    }
 
     // Check distance is in the scale invariance region of the MapPoint
     const float maxDistance = pMP->GetMaxDistanceInvariance();

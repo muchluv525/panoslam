@@ -90,7 +90,7 @@ namespace ORB_SLAM3 {
 
         unsigned int GetId() { return mnId; }
 
-        unsigned int GetType() { return mnType; }
+        unsigned int GetType() const { return mnType; }
 
         const static unsigned int CAM_PINHOLE = 0;
         const static unsigned int CAM_FISHEYE = 1;

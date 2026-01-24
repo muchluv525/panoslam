@@ -213,7 +213,19 @@ pangolin::Var<int>   menuPipeSlicePts("menu.Pipe_slice_pts", 0, false);
     Twc.SetIdentity();
     pangolin::OpenGlMatrix Ow; // Oriented with g in the z axis
     Ow.SetIdentity();
-    cv::namedWindow("ORB-SLAM3: Current Frame");
+    // Use a resizable OpenCV window and cap the displayed frame size.
+    // (ERP frames can be 4K+, autosize would create a huge window.)
+    const int kMaxFrameWinW = 1280;
+    const int kMaxFrameWinH = 720;
+    cv::namedWindow("ORB-SLAM3: Current Frame", cv::WINDOW_NORMAL);
+    // Initial window size (cap to max). Note: cv::resizeWindow affects the window, not the image buffer.
+    {
+        int initW = static_cast<int>((both ? 2.0f : 1.0f) * mImageWidth * mImageViewerScale);
+        int initH = static_cast<int>(mImageHeight * mImageViewerScale);
+        initW = std::max(320, std::min(kMaxFrameWinW, initW));
+        initH = std::max(240, std::min(kMaxFrameWinH, initH));
+        cv::resizeWindow("ORB-SLAM3: Current Frame", initW, initH);
+    }
 
     bool bFollow = true;
     bool bLocalizationMode = false;
@@ -365,6 +377,19 @@ pangolin::Var<int>   menuPipeSlicePts("menu.Pipe_slice_pts", 0, false);
             int width = toShow.cols * mImageViewerScale;
             int height = toShow.rows * mImageViewerScale;
             cv::resize(toShow, toShow, cv::Size(width, height));
+        }
+
+        // Cap the displayed image size for very large inputs (e.g., 4K equirectangular).
+        // Keep aspect ratio.
+        if (toShow.cols > kMaxFrameWinW || toShow.rows > kMaxFrameWinH)
+        {
+            const float sx = static_cast<float>(kMaxFrameWinW) / static_cast<float>(toShow.cols);
+            const float sy = static_cast<float>(kMaxFrameWinH) / static_cast<float>(toShow.rows);
+            const float s = std::min(sx, sy);
+            if (s > 0.0f && s < 1.0f)
+            {
+                cv::resize(toShow, toShow, cv::Size(), s, s, cv::INTER_AREA);
+            }
         }
 
         cv::imshow("ORB-SLAM3: Current Frame",toShow);

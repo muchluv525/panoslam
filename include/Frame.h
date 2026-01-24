@@ -86,7 +86,8 @@ public:
 
     // Set IMU pose and velocity (implicitly changes camera pose)
     void SetImuPoseVelocity(const Eigen::Matrix3f &Rwb, const Eigen::Vector3f &twb, const Eigen::Vector3f &Vwb);
-
+    void ComputeBearings();
+    std::vector<Eigen::Vector3f> mvBearings;
     Eigen::Matrix<float,3,1> GetImuPosition() const;
     Eigen::Matrix<float,3,3> GetImuRotation();
     Sophus::SE3<float> GetImuPose();

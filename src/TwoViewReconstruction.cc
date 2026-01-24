@@ -25,6 +25,10 @@
 
 #include<thread>
 
+#include <Eigen/Dense>
+#include <limits>
+#include <numeric>
+
 
 using namespace std;
 namespace ORB_SLAM3
@@ -925,5 +929,328 @@ namespace ORB_SLAM3
         if(R2.determinant() < 0)
             R2 = -R2;
     }
+
+
+/*
+ * ===================== Equirectangular / bearing-vector Two-View Reconstruction =====================
+ *
+ * This implementation follows the stella_vslam design choice for equirectangular / central cameras:
+ *   - Use Essential matrix on bearing vectors (epipolar constraint: b2^T E b1 = 0)
+ *   - Do NOT enforce positive depth / cheirality for candidate selection (depth_is_positive=false)
+ *   - Triangulate from two bearing rays (least-squares closest point of two lines)
+ *
+ * NOTE:
+ *   - ORB-SLAM3 original initializer (Homography/Fundamental on image plane) remains unchanged above.
+ *   - This bearing-based API is exposed as FREE FUNCTIONS (no header change required).
+ *   - Wire it from your Equirectangular camera's ReconstructWithTwoViews(...) using Frame::mvBearings.
+ */
+
+namespace {
+
+inline float clampf(const float v, const float lo, const float hi) {
+    return std::max(lo, std::min(hi, v));
+}
+
+inline Eigen::Matrix3f Skew(const Eigen::Vector3f &t) {
+    Eigen::Matrix3f tx;
+    tx <<     0.f, -t.z(),  t.y(),
+           t.z(),     0.f, -t.x(),
+          -t.y(),  t.x(),    0.f;
+    return tx;
+}
+
+// Compute Essential matrix from >=8 bearing correspondences using normalized 8-point algorithm on b2^T E b1 = 0.
+// Bearings must be unit vectors.
+static bool ComputeEssential8pt(const std::vector<Eigen::Vector3f> &b1,
+                               const std::vector<Eigen::Vector3f> &b2,
+                               Eigen::Matrix3f &E_out) {
+    const int N = static_cast<int>(b1.size());
+    if (N < 8 || b2.size() != b1.size()) return false;
+
+    Eigen::MatrixXf A(N, 9);
+    for (int i = 0; i < N; ++i) {
+        const Eigen::Vector3f &p = b1[i];
+        const Eigen::Vector3f &q = b2[i];
+        // row = vec(q * p^T) = [q.x*p.x, q.x*p.y, q.x*p.z, q.y*p.x, ... , q.z*p.z]
+        A(i,0) = q.x()*p.x(); A(i,1) = q.x()*p.y(); A(i,2) = q.x()*p.z();
+        A(i,3) = q.y()*p.x(); A(i,4) = q.y()*p.y(); A(i,5) = q.y()*p.z();
+        A(i,6) = q.z()*p.x(); A(i,7) = q.z()*p.y(); A(i,8) = q.z()*p.z();
+    }
+
+    Eigen::JacobiSVD<Eigen::MatrixXf> svdA(A, Eigen::ComputeFullV);
+    Eigen::VectorXf e = svdA.matrixV().col(8); // smallest singular value
+    Eigen::Matrix3f E;
+    E << e(0), e(1), e(2),
+         e(3), e(4), e(5),
+         e(6), e(7), e(8);
+
+    // Enforce essential constraints: rank 2 with equal first two singular values
+    Eigen::JacobiSVD<Eigen::Matrix3f> svdE(E, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Eigen::Vector3f s = svdE.singularValues();
+    const float s_avg = 0.5f * (s(0) + s(1));
+    Eigen::Matrix3f S = Eigen::Matrix3f::Zero();
+    S(0,0) = s_avg;
+    S(1,1) = s_avg;
+    // S(2,2) = 0
+    E_out = svdE.matrixU() * S * svdE.matrixV().transpose();
+    return true;
+}
+
+// Epipolar plane deviation angle: angle between b2 and plane normal n2 = E*b1.
+// For unit b2, sin(angle) = |b2·n2| / ||n2||.
+inline float EpipolarAngle(const Eigen::Matrix3f &E, const Eigen::Vector3f &b1, const Eigen::Vector3f &b2) {
+    const Eigen::Vector3f n2 = E * b1;
+    const float nn = n2.norm();
+    if (nn < 1e-8f) return static_cast<float>(M_PI);
+    const float s = std::fabs(b2.dot(n2)) / nn;
+    return std::asin(clampf(s, 0.f, 1.f));
+}
+
+// Triangulate point in camera-1 coordinates from two bearing rays and T21 (x2 = R21*x1 + t21).
+static bool TriangulateBearingsLS(const Eigen::Vector3f &b1_c1,
+                                 const Eigen::Vector3f &b2_c2,
+                                 const Eigen::Matrix3f &R21,
+                                 const Eigen::Vector3f &t21,
+                                 Eigen::Vector3f &X_c1) {
+    // Camera2 center in camera1 coordinates
+    const Eigen::Vector3f C2 = -R21.transpose() * t21;
+    const Eigen::Vector3f d1 = b1_c1;                     // already unit
+    const Eigen::Vector3f d2 = R21.transpose() * b2_c2;   // bearing2 expressed in cam1
+
+    const float d1d1 = d1.dot(d1);
+    const float d2d2 = d2.dot(d2);
+    const float d1d2 = d1.dot(d2);
+
+    Eigen::Matrix2f M;
+    M(0,0) = d1d1;  M(0,1) = -d1d2;
+    M(1,0) = -d1d2; M(1,1) = d2d2;
+
+    const float det = M.determinant();
+    if (std::fabs(det) < 1e-8f) return false;
+
+    Eigen::Vector2f rhs;
+    rhs(0) = d1.dot(C2);
+    rhs(1) = d2.dot(C2);
+
+    const Eigen::Vector2f lamb = M.inverse() * rhs;
+    const float lambda1 = lamb(0);
+    const float lambda2 = lamb(1);
+
+    const Eigen::Vector3f P1 = lambda1 * d1;
+    const Eigen::Vector3f P2 = C2 + lambda2 * d2;
+
+    X_c1 = 0.5f * (P1 + P2);
+
+    if (!std::isfinite(X_c1.x()) || !std::isfinite(X_c1.y()) || !std::isfinite(X_c1.z())) return false;
+    return true;
+}
+
+inline float BearingReprojAngle(const Eigen::Vector3f &b_obs, const Eigen::Vector3f &b_pred_unit) {
+    return std::acos(clampf(b_obs.dot(b_pred_unit), -1.f, 1.f));
+}
+
+} // anonymous namespace
+
+
+bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearings1,
+                                    const std::vector<Eigen::Vector3f> &bearings2,
+                                    const std::vector<int> &vMatches12,
+                                    Sophus::SE3f &T21,
+                                    std::vector<cv::Point3f> &vP3D,
+                                    std::vector<bool> &vbTriangulated,
+                                    const float max_epipolar_angle_rad,
+                                    const float max_reproj_angle_rad,
+                                    const int ransac_iterations)
+{
+    // Output arrays are aligned to frame-1 keypoints (same as ORB-SLAM3 original initializer).
+    vP3D.assign(bearings1.size(), cv::Point3f(0,0,0));
+    vbTriangulated.assign(bearings1.size(), false);
+
+    if (bearings1.empty() || bearings2.empty()) return false;
+    if (vMatches12.size() != bearings2.size()) return false;
+
+    // Build match list: (idx2, idx1)
+    std::vector<std::pair<int,int>> matches;
+    matches.reserve(bearings2.size());
+    for (int i2 = 0; i2 < (int)vMatches12.size(); ++i2) {
+        const int i1 = vMatches12[i2];
+        if (i1 >= 0) matches.emplace_back(i2, i1);
+    }
+    const int N = (int)matches.size();
+    if (N < 15) return false;
+
+    // Pre-generate minimal sets (8) like ORB-SLAM3 does.
+    std::vector<int> allIdx(N);
+    std::iota(allIdx.begin(), allIdx.end(), 0);
+    DUtils::Random::SeedRandOnce(0);
+
+    int bestInliers = 0;
+    float bestScore = -1.f;
+    Eigen::Matrix3f bestE = Eigen::Matrix3f::Zero();
+    std::vector<char> bestMask(N, 0);
+
+    const float sinThr = std::sin(max_epipolar_angle_rad);
+
+    for (int it = 0; it < ransac_iterations; ++it) {
+        // sample 8 unique indices
+        std::vector<int> pool = allIdx;
+        std::vector<int> sample;
+        sample.reserve(8);
+        for (int k = 0; k < 8; ++k) {
+            const int r = DUtils::Random::RandomInt(0, (int)pool.size()-1);
+            sample.push_back(pool[r]);
+            pool[r] = pool.back();
+            pool.pop_back();
+        }
+
+        std::vector<Eigen::Vector3f> b1s, b2s;
+        b1s.reserve(8); b2s.reserve(8);
+        for (int k = 0; k < 8; ++k) {
+            const auto &m = matches[sample[k]];
+            b1s.push_back(bearings1[m.second]);
+            b2s.push_back(bearings2[m.first]);
+        }
+
+        Eigen::Matrix3f E;
+        if (!ComputeEssential8pt(b1s, b2s, E)) continue;
+
+        int inliers = 0;
+        float score = 0.f;
+        std::vector<char> mask(N, 0);
+
+        for (int i = 0; i < N; ++i) {
+            const auto &m = matches[i];
+            const Eigen::Vector3f &b1 = bearings1[m.second];
+            const Eigen::Vector3f &b2 = bearings2[m.first];
+
+            const Eigen::Vector3f n2 = E * b1;
+            const float nn = n2.norm();
+            if (nn < 1e-8f) continue;
+
+            const float r = std::fabs(b2.dot(n2));  // |b2^T E b1|
+            const float thr = nn * sinThr;
+            if (r < thr) {
+                mask[i] = 1;
+                inliers++;
+                // scoring: tighter residual gets higher score
+                const float normed = r / (thr + 1e-8f);
+                score += (1.f - normed);
+            }
+        }
+
+        if (inliers > bestInliers || (inliers == bestInliers && score > bestScore)) {
+            bestInliers = inliers;
+            bestScore = score;
+            bestE = E;
+            bestMask.swap(mask);
+        }
+    }
+
+    if (bestInliers < 15) return false;
+
+    // Decompose E to candidates
+    Eigen::JacobiSVD<Eigen::Matrix3f> svd(bestE, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Eigen::Matrix3f U = svd.matrixU();
+    Eigen::Matrix3f Vt = svd.matrixV().transpose();
+    if (U.determinant() < 0) U = -U;
+    if (Vt.determinant() < 0) Vt = -Vt;
+
+    Eigen::Matrix3f W;
+    W << 0.f,-1.f,0.f,
+         1.f, 0.f,0.f,
+         0.f, 0.f,1.f;
+
+    Eigen::Matrix3f R1 = U * W * Vt;
+    Eigen::Matrix3f R2 = U * W.transpose() * Vt;
+    if (R1.determinant() < 0) R1 = -R1;
+    if (R2.determinant() < 0) R2 = -R2;
+
+    Eigen::Vector3f t = U.col(2);
+    if (t.norm() < 1e-8f) return false;
+    t.normalize();
+
+    struct Candidate {
+        Eigen::Matrix3f R;
+        Eigen::Vector3f t;
+    };
+    std::vector<Candidate> cands = {
+        {R1,  t},
+        {R1, -t},
+        {R2,  t},
+        {R2, -t}
+    };
+
+    int bestGood = -1;
+    float bestParallax = 0.f;
+    Sophus::SE3f bestT21;
+    std::vector<cv::Point3f> bestP3D(bearings1.size(), cv::Point3f(0,0,0));
+    std::vector<bool> bestTri(bearings1.size(), false);
+
+    // Evaluate candidates (stella: depth_is_positive=false for equirect)
+    for (const auto &cand : cands) {
+        const Eigen::Matrix3f &R21 = cand.R;
+        const Eigen::Vector3f &t21 = cand.t;
+
+        int good = 0;
+        std::vector<float> cosParallax;
+        cosParallax.reserve(bestInliers);
+
+        std::vector<cv::Point3f> P3Dtmp(bearings1.size(), cv::Point3f(0,0,0));
+        std::vector<bool> Tritmp(bearings1.size(), false);
+
+        for (int i = 0; i < N; ++i) {
+            if (!bestMask[i]) continue;
+            const auto &m = matches[i];
+            const int i2 = m.first;
+            const int i1 = m.second;
+
+            const Eigen::Vector3f &b1 = bearings1[i1];
+            const Eigen::Vector3f &b2 = bearings2[i2];
+
+            Eigen::Vector3f X1;
+            if (!TriangulateBearingsLS(b1, b2, R21, t21, X1)) continue;
+
+            // Reprojection as bearings
+            Eigen::Vector3f b1p = X1.normalized();
+            Eigen::Vector3f X2 = R21 * X1 + t21;
+            Eigen::Vector3f b2p = X2.normalized();
+
+            const float ang1 = BearingReprojAngle(b1, b1p);
+            const float ang2 = BearingReprojAngle(b2, b2p);
+            if (ang1 > max_reproj_angle_rad || ang2 > max_reproj_angle_rad) continue;
+
+            // Parallax (angle between rays)
+            const Eigen::Vector3f b2_in_1 = (R21.transpose() * b2).normalized();
+            const float cpar = clampf(b1.dot(b2_in_1), -1.f, 1.f);
+            cosParallax.push_back(cpar);
+
+            P3Dtmp[i1] = cv::Point3f(X1.x(), X1.y(), X1.z());
+            Tritmp[i1] = true;
+            good++;
+        }
+
+        float parallaxDeg = 0.f;
+        if (!cosParallax.empty()) {
+            std::sort(cosParallax.begin(), cosParallax.end());
+            const int idx = std::min(50, (int)cosParallax.size()-1);
+            parallaxDeg = std::acos(cosParallax[idx]) * 180.f / static_cast<float>(M_PI);
+        }
+
+        if (good > bestGood || (good == bestGood && parallaxDeg > bestParallax)) {
+            bestGood = good;
+            bestParallax = parallaxDeg;
+            bestT21 = Sophus::SE3f(R21, t21);
+            bestP3D.swap(P3Dtmp);
+            bestTri.swap(Tritmp);
+        }
+    }
+
+    if (bestGood < 15) return false;
+
+    T21 = bestT21;
+    vP3D.swap(bestP3D);
+    vbTriangulated.swap(bestTri);
+    return true;
+}
 
 } //namespace ORB_SLAM

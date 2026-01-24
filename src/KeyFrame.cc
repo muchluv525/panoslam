@@ -17,12 +17,34 @@
 */
 
 #include "KeyFrame.h"
+
+#include <cmath>
+#include <algorithm>
 #include "Converter.h"
 #include "ImuTypes.h"
 #include<mutex>
 
 namespace ORB_SLAM3
 {
+
+namespace {
+inline float WrapU(float u, float width) {
+    u = std::fmod(u, width);
+    if (u < 0.0f) u += width;
+    return u;
+}
+inline float WrapDeltaU(float u1, float u2, float width) {
+    float du = std::fabs(u1 - u2);
+    if (du > 0.5f * width) du = width - du;
+    return du;
+}
+inline int WrapGridX(int ix, int cols) {
+    ix %= cols;
+    if (ix < 0) ix += cols;
+    return ix;
+}
+} // namespace
+
 
 long unsigned int KeyFrame::nNextId=0;
 
@@ -701,44 +723,56 @@ void KeyFrame::EraseConnection(KeyFrame* pKF)
 }
 
 
+
 vector<size_t> KeyFrame::GetFeaturesInArea(const float &x, const float &y, const float &r, const bool bRight) const
 {
     vector<size_t> vIndices;
     vIndices.reserve(N);
 
+    const bool isEquirect = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+    const float imgW = (mnMaxX - mnMinX);
+    const float xq = isEquirect ? (mnMinX + WrapU(x - mnMinX, imgW)) : x;
+
     float factorX = r;
     float factorY = r;
 
-    const int nMinCellX = max(0,(int)floor((x-mnMinX-factorX)*mfGridElementWidthInv));
-    if(nMinCellX>=mnGridCols)
-        return vIndices;
+    int nMinCellX, nMaxCellX;
+    if(isEquirect)
+    {
+        nMinCellX = (int)floor((xq-mnMinX-factorX)*mfGridElementWidthInv);
+        nMaxCellX = (int)ceil ((xq-mnMinX+factorX)*mfGridElementWidthInv);
+    }
+    else
+    {
+        nMinCellX = max(0,(int)floor((xq-mnMinX-factorX)*mfGridElementWidthInv));
+        if(nMinCellX>=mnGridCols) return vIndices;
 
-    const int nMaxCellX = min((int)mnGridCols-1,(int)ceil((x-mnMinX+factorX)*mfGridElementWidthInv));
-    if(nMaxCellX<0)
-        return vIndices;
+        nMaxCellX = min((int)mnGridCols-1,(int)ceil((xq-mnMinX+factorX)*mfGridElementWidthInv));
+        if(nMaxCellX<0) return vIndices;
+    }
 
     const int nMinCellY = max(0,(int)floor((y-mnMinY-factorY)*mfGridElementHeightInv));
-    if(nMinCellY>=mnGridRows)
-        return vIndices;
+    if(nMinCellY>=mnGridRows) return vIndices;
 
     const int nMaxCellY = min((int)mnGridRows-1,(int)ceil((y-mnMinY+factorY)*mfGridElementHeightInv));
-    if(nMaxCellY<0)
-        return vIndices;
+    if(nMaxCellY<0) return vIndices;
 
     for(int ix = nMinCellX; ix<=nMaxCellX; ix++)
     {
+        const int ixw = isEquirect ? WrapGridX(ix, mnGridCols) : ix;
         for(int iy = nMinCellY; iy<=nMaxCellY; iy++)
         {
-            const vector<size_t> vCell = (!bRight) ? mGrid[ix][iy] : mGridRight[ix][iy];
+            const vector<size_t> vCell = (!bRight) ? mGrid[ixw][iy] : mGridRight[ixw][iy];
             for(size_t j=0, jend=vCell.size(); j<jend; j++)
             {
                 const cv::KeyPoint &kpUn = (NLeft == -1) ? mvKeysUn[vCell[j]]
                                                          : (!bRight) ? mvKeys[vCell[j]]
                                                                      : mvKeysRight[vCell[j]];
-                const float distx = kpUn.pt.x-x;
-                const float disty = kpUn.pt.y-y;
 
-                if(fabs(distx)<r && fabs(disty)<r)
+                const float distx = isEquirect ? WrapDeltaU(kpUn.pt.x, xq, imgW) : std::fabs(kpUn.pt.x - xq);
+                const float disty = std::fabs(kpUn.pt.y - y);
+
+                if(distx<r && disty<r)
                     vIndices.push_back(vCell[j]);
             }
         }
@@ -749,6 +783,11 @@ vector<size_t> KeyFrame::GetFeaturesInArea(const float &x, const float &y, const
 
 bool KeyFrame::IsInImage(const float &x, const float &y) const
 {
+    // Stella-vslam aligned: equirectangular u is periodic -> do not hard-reject by x
+    if(mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR)
+    {
+        return (y>=mnMinY && y<mnMaxY);
+    }
     return (x>=mnMinX && x<mnMaxX && y>=mnMinY && y<mnMaxY);
 }
 

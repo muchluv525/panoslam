@@ -27,10 +27,31 @@
 
 #include<stdint-gcc.h>
 
+#include <cmath>
+
 using namespace std;
 
 namespace ORB_SLAM3
 {
+    // --- Equirectangular seam helpers (stella-vslam aligned: u is periodic) ---
+    static inline bool IsEquirect(const GeometricCamera* cam) {
+        return cam && cam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR;
+    }
+    static inline float WrapU(float u, float width) {
+        u = std::fmod(u, width);
+        if (u < 0.0f) u += width;
+        return u;
+    }
+    static inline float WrapUInBounds(float u, float minX, float maxX) {
+        const float w = maxX - minX;
+        return minX + WrapU(u - minX, w);
+    }
+    static inline float WrapDeltaU(float u1, float u2, float width) {
+        float du = std::fabs(u1 - u2);
+        if (du > 0.5f * width) du = width - du;
+        return du;
+    }
+
 
     const int ORBmatcher::TH_HIGH = 100;
     const int ORBmatcher::TH_LOW = 50;
@@ -456,15 +477,17 @@ namespace ORB_SLAM3
 
             // Transform into Camera Coords.
             Eigen::Vector3f p3Dc = Tcw * p3Dw;
+            const bool isEq = IsEquirect(pKF->mpCamera);
 
-            // Depth must be positive
-            if(p3Dc(2)<0.0)
+            // Depth must be positive (pinhole only; equirectangular allows points behind)
+            if(!isEq && p3Dc(2)<0.0)
                 continue;
 
             // Project into Image
-            const Eigen::Vector2f uv = pKF->mpCamera->project(p3Dc);
+            Eigen::Vector2f uv = pKF->mpCamera->project(p3Dc);
+            if(isEq) uv(0) = WrapUInBounds(uv(0), pKF->mnMinX, pKF->mnMaxX);
 
-            // Point must be inside the image
+            // Point must be inside the image (equirect: x is periodic)
             if(!pKF->IsInImage(uv(0),uv(1)))
                 continue;
 
@@ -565,22 +588,31 @@ namespace ORB_SLAM3
             // Transform into Camera Coords.
             Eigen::Vector3f p3Dc = Tcw * p3Dw;
 
-            // Depth must be positive
-            if(p3Dc(2)<0.0)
+            // Depth must be positive (pinhole only; equirectangular allows points behind)
+            if(!IsEquirect(pKF->mpCamera) && p3Dc(2)<0.0)
                 continue;
 
             // Project into Image
-            const float invz = 1/p3Dc(2);
-            const float x = p3Dc(0)*invz;
-            const float y = p3Dc(1)*invz;
+float u, v;
+if(IsEquirect(pKF->mpCamera))
+{
+    Eigen::Vector2f uv = pKF->mpCamera->project(p3Dc);
+    u = WrapUInBounds(uv(0), pKF->mnMinX, pKF->mnMaxX);
+    v = uv(1);
+}
+else
+{
+    const float invz = 1/p3Dc(2);
+    const float x = p3Dc(0)*invz;
+    const float y = p3Dc(1)*invz;
 
-            const float u = fx*x+cx;
-            const float v = fy*y+cy;
+    u = fx*x+cx;
+    v = fy*y+cy;
+}
 
-            // Point must be inside the image
-            if(!pKF->IsInImage(u,v))
-                continue;
-
+// Point must be inside the image
+if(!pKF->IsInImage(u,v))
+    continue;
             // Depth must be inside the scale invariance region of the point
             const float maxDistance = pMP->GetMaxDistanceInvariance();
             const float minDistance = pMP->GetMinDistanceInvariance();
@@ -1199,24 +1231,27 @@ namespace ORB_SLAM3
             Eigen::Vector3f p3Dc = Tcw * p3Dw;
 
             // Depth must be positive
-            if(p3Dc(2)<0.0f)
+            if(!IsEquirect(pKF->mpCamera) && p3Dc(2)<0.0f)
             {
                 count_negdepth++;
                 continue;
             }
 
-            const float invz = 1/p3Dc(2);
+const bool isEq = IsEquirect(pKF->mpCamera);
+float invz = 0.0f;
+if(!isEq) invz = 1/p3Dc(2);
 
-            const Eigen::Vector2f uv = pCamera->project(p3Dc);
+Eigen::Vector2f uv = pCamera->project(p3Dc);
+if(isEq) uv(0) = WrapUInBounds(uv(0), pKF->mnMinX, pKF->mnMaxX);
 
-            // Point must be inside the image
-            if(!pKF->IsInImage(uv(0),uv(1)))
-            {
+// Point must be inside the image
+if(!pKF->IsInImage(uv(0),uv(1)))
+{
                 count_notinim++;
                 continue;
             }
 
-            const float ur = uv(0)-bf*invz;
+            const float ur = (!IsEquirect(pKF->mpCamera)) ? (uv(0)-bf*invz) : 0.0f;
 
             const float maxDistance = pMP->GetMaxDistanceInvariance();
             const float minDistance = pMP->GetMinDistanceInvariance();
@@ -1275,7 +1310,7 @@ namespace ORB_SLAM3
                     const float &kpx = kp.pt.x;
                     const float &kpy = kp.pt.y;
                     const float &kpr = pKF->mvuRight[idx];
-                    const float ex = uv(0)-kpx;
+                    const float ex = IsEquirect(pKF->mpCamera) ? WrapDeltaU(uv(0), kpx, (pKF->mnMaxX - pKF->mnMinX)) : (uv(0)-kpx);
                     const float ey = uv(1)-kpy;
                     const float er = ur-kpr;
                     const float e2 = ex*ex+ey*ey+er*er;
@@ -1287,7 +1322,7 @@ namespace ORB_SLAM3
                 {
                     const float &kpx = kp.pt.x;
                     const float &kpy = kp.pt.y;
-                    const float ex = uv(0)-kpx;
+                    const float ex = IsEquirect(pKF->mpCamera) ? WrapDeltaU(uv(0), kpx, (pKF->mnMaxX - pKF->mnMinX)) : (uv(0)-kpx);
                     const float ey = uv(1)-kpy;
                     const float e2 = ex*ex+ey*ey;
 
@@ -1372,11 +1407,12 @@ namespace ORB_SLAM3
             Eigen::Vector3f p3Dc = Tcw * p3Dw;
 
             // Depth must be positive
-            if(p3Dc(2)<0.0f)
+            if(!IsEquirect(pKF->mpCamera) && p3Dc(2)<0.0f)
                 continue;
 
             // Project into Image
-            const Eigen::Vector2f uv = pKF->mpCamera->project(p3Dc);
+            Eigen::Vector2f uv = pKF->mpCamera->project(p3Dc);
+            if(IsEquirect(pKF->mpCamera)) uv(0) = WrapUInBounds(uv(0), pKF->mnMinX, pKF->mnMaxX);
 
             // Point must be inside the image
             if(!pKF->IsInImage(uv(0),uv(1)))
@@ -1508,20 +1544,29 @@ namespace ORB_SLAM3
             Eigen::Vector3f p3Dc2 = S21 * p3Dc1;
 
             // Depth must be positive
-            if(p3Dc2(2)<0.0)
+            if(!IsEquirect(pKF2->mpCamera) && p3Dc2(2)<0.0)
                 continue;
 
-            const float invz = 1.0/p3Dc2(2);
-            const float x = p3Dc2(0)*invz;
-            const float y = p3Dc2(1)*invz;
+float u, v;
+if(IsEquirect(pKF2->mpCamera))
+{
+    Eigen::Vector2f uv = pKF2->mpCamera->project(p3Dc2);
+    u = WrapUInBounds(uv(0), pKF2->mnMinX, pKF2->mnMaxX);
+    v = uv(1);
+}
+else
+{
+    const float invz = 1.0/p3Dc2(2);
+    const float x = p3Dc2(0)*invz;
+    const float y = p3Dc2(1)*invz;
 
-            const float u = fx*x+cx;
-            const float v = fy*y+cy;
+    u = fx*x+cx;
+    v = fy*y+cy;
+}
 
-            // Point must be inside the image
-            if(!pKF2->IsInImage(u,v))
-                continue;
-
+// Point must be inside the image
+if(!pKF2->IsInImage(u,v))
+    continue;
             const float maxDistance = pMP->GetMaxDistanceInvariance();
             const float minDistance = pMP->GetMinDistanceInvariance();
             const float dist3D = p3Dc2.norm();
@@ -1588,20 +1633,29 @@ namespace ORB_SLAM3
             Eigen::Vector3f p3Dc1 = S12 * p3Dc2;
 
             // Depth must be positive
-            if(p3Dc1(2)<0.0)
+            if(!IsEquirect(pKF1->mpCamera) && p3Dc1(2)<0.0)
                 continue;
 
-            const float invz = 1.0/p3Dc1(2);
-            const float x = p3Dc1(0)*invz;
-            const float y = p3Dc1(1)*invz;
+float u, v;
+if(IsEquirect(pKF1->mpCamera))
+{
+    Eigen::Vector2f uv = pKF1->mpCamera->project(p3Dc1);
+    u = WrapUInBounds(uv(0), pKF1->mnMinX, pKF1->mnMaxX);
+    v = uv(1);
+}
+else
+{
+    const float invz = 1.0/p3Dc1(2);
+    const float x = p3Dc1(0)*invz;
+    const float y = p3Dc1(1)*invz;
 
-            const float u = fx*x+cx;
-            const float v = fy*y+cy;
+    u = fx*x+cx;
+    v = fy*y+cy;
+}
 
-            // Point must be inside the image
-            if(!pKF1->IsInImage(u,v))
-                continue;
-
+// Point must be inside the image
+if(!pKF1->IsInImage(u,v))
+    continue;
             const float maxDistance = pMP->GetMaxDistanceInvariance();
             const float minDistance = pMP->GetMinDistanceInvariance();
             const float dist3D = p3Dc1.norm();
@@ -1707,12 +1761,13 @@ namespace ORB_SLAM3
                     const float yc = x3Dc(1);
                     const float invzc = 1.0/x3Dc(2);
 
-                    if(invzc<0)
+                    if(!IsEquirect(CurrentFrame.mpCamera) && invzc<0)
                         continue;
 
                     Eigen::Vector2f uv = CurrentFrame.mpCamera->project(x3Dc);
+                    if(IsEquirect(CurrentFrame.mpCamera)) uv(0) = WrapUInBounds(uv(0), CurrentFrame.mnMinX, CurrentFrame.mnMaxX);
 
-                    if(uv(0)<CurrentFrame.mnMinX || uv(0)>CurrentFrame.mnMaxX)
+                    if(!IsEquirect(CurrentFrame.mpCamera) && (uv(0)<CurrentFrame.mnMinX || uv(0)>CurrentFrame.mnMaxX))
                         continue;
                     if(uv(1)<CurrentFrame.mnMinY || uv(1)>CurrentFrame.mnMaxY)
                         continue;
@@ -1748,7 +1803,7 @@ namespace ORB_SLAM3
                             if(CurrentFrame.mvpMapPoints[i2]->Observations()>0)
                                 continue;
 
-                        if(CurrentFrame.Nleft == -1 && CurrentFrame.mvuRight[i2]>0)
+                        if(!IsEquirect(CurrentFrame.mpCamera) && CurrentFrame.Nleft == -1 && CurrentFrame.mvuRight[i2]>0)
                         {
                             const float ur = uv(0) - CurrentFrame.mbf*invzc;
                             const float er = fabs(ur - CurrentFrame.mvuRight[i2]);
@@ -1913,9 +1968,10 @@ namespace ORB_SLAM3
                     Eigen::Vector3f x3Dw = pMP->GetWorldPos();
                     Eigen::Vector3f x3Dc = Tcw * x3Dw;
 
-                    const Eigen::Vector2f uv = CurrentFrame.mpCamera->project(x3Dc);
+                    Eigen::Vector2f uv = CurrentFrame.mpCamera->project(x3Dc);
+                    if(IsEquirect(CurrentFrame.mpCamera)) uv(0) = WrapUInBounds(uv(0), CurrentFrame.mnMinX, CurrentFrame.mnMaxX);
 
-                    if(uv(0)<CurrentFrame.mnMinX || uv(0)>CurrentFrame.mnMaxX)
+                    if(!IsEquirect(CurrentFrame.mpCamera) && (uv(0)<CurrentFrame.mnMinX || uv(0)>CurrentFrame.mnMaxX))
                         continue;
                     if(uv(1)<CurrentFrame.mnMinY || uv(1)>CurrentFrame.mnMaxY)
                         continue;

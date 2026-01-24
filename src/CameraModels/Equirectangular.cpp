@@ -1,6 +1,20 @@
 #include "Equirectangular.h"
 #include <iostream>
 
+// Bearer-based two-view reconstruction (stella-vslam style) is implemented in TwoViewReconstruction.cc
+// Forward declare here so we don't need to modify headers.
+namespace ORB_SLAM3 {
+bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearings1,
+                                    const std::vector<Eigen::Vector3f> &bearings2,
+                                    const std::vector<int> &vMatches21,
+                                    Sophus::SE3f &T21,
+                                    std::vector<cv::Point3f> &vP3D,
+                                    std::vector<bool> &vbTriangulated,
+                                    float max_epipolar_angle_rad,
+                                    float max_reproj_angle_rad,
+                                    int ransac_iterations);
+} // namespace ORB_SLAM3
+
 namespace ORB_SLAM3 {
 
 static inline Eigen::Vector3d normalizeVec(const Eigen::Vector3d& v)
@@ -187,10 +201,15 @@ bool Equirectangular::matchAndtriangulate(const cv::KeyPoint& kp1, const cv::Key
     const Eigen::Vector3f P2 = O2 + t*d2;
     const Eigen::Vector3f Pw = 0.5f*(P1 + P2);
 
-    // depth check (Zc>0)
-    const Eigen::Vector3f Xc1 = (Tcw1 * Pw);
-    const Eigen::Vector3f Xc2 = (Tcw2 * Pw);
-    if(Xc1.z() <= 0.f || Xc2.z() <= 0.f) return false;
+    // Stella-vslam aligned: equirectangular does not enforce positive depth.
+    // Keep the check only for non-equirect (pinhole-like) cameras.
+    const bool thisE = (this->GetType() == CAM_EQUIRECTANGULAR);
+    const bool otherE = (pOther && pOther->GetType() == CAM_EQUIRECTANGULAR);
+    if(!(thisE || otherE)) {
+        const Eigen::Vector3f Xc1 = (Tcw1 * Pw);
+        const Eigen::Vector3f Xc2 = (Tcw2 * Pw);
+        if(Xc1.z() <= 0.f || Xc2.z() <= 0.f) return false;
+    }
 
     x3Dtriangulated = Pw;
     return true;
@@ -203,10 +222,47 @@ bool Equirectangular::ReconstructWithTwoViews(const std::vector<cv::KeyPoint>& v
                                               std::vector<cv::Point3f> &vP3D,
                                               std::vector<bool> &vbTriangulated)
 {
-    // 你还没改初始化：这里先返回 false 保证能编译/运行
-    (void)vKeys1; (void)vKeys2; (void)vMatches12; (void)T21; (void)vP3D; (void)vbTriangulated;
-    std::cerr << "[Equirectangular] ReconstructWithTwoViews not implemented yet.\n";
-    return false;
+    // Stella-vslam aligned initialization for equirectangular:
+    // - use bearing vectors as primary observations
+    // - estimate relative pose via Essential(5pt) on bearings with RANSAC
+    // - triangulate with two rays; do NOT enforce positive depth
+
+    // Build bearings
+    std::vector<Eigen::Vector3f> bearings1(vKeys1.size());
+    std::vector<Eigen::Vector3f> bearings2(vKeys2.size());
+    for (size_t i = 0; i < vKeys1.size(); ++i) {
+        Eigen::Vector3f b = unprojectEig(vKeys1[i].pt);
+        const float n = b.norm();
+        bearings1[i] = (n > 0.f) ? (b / n) : Eigen::Vector3f(0,0,1);
+    }
+    for (size_t j = 0; j < vKeys2.size(); ++j) {
+        Eigen::Vector3f b = unprojectEig(vKeys2[j].pt);
+        const float n = b.norm();
+        bearings2[j] = (n > 0.f) ? (b / n) : Eigen::Vector3f(0,0,1);
+    }
+
+    // ORB-SLAM3 gives vMatches12 as: index in frame2 for each keypoint in frame1.
+    // Our bearing initializer expects the inverse mapping (frame2 -> frame1),
+    // so we invert it here.
+    std::vector<int> vMatches21(vKeys2.size(), -1);
+    for (int i1 = 0; i1 < (int)vMatches12.size(); ++i1) {
+        const int i2 = vMatches12[i1];
+        if (i2 >= 0 && i2 < (int)vKeys2.size()) {
+            vMatches21[i2] = i1;
+        }
+    }
+
+    // Thresholds aligned with stella-vslam defaults:
+    // - epipolar plane cosine threshold corresponds to ~1 degree
+    // - reprojection checked in bearing-angle space: start with ~2 degrees
+    constexpr float kDegToRad = static_cast<float>(M_PI / 180.0);
+    const float max_epi_angle = 1.0f * kDegToRad;
+    const float max_reproj_angle = 2.0f * kDegToRad;
+    const int ransac_iters = 2000;
+
+    return ReconstructFromBearingsEquirect(bearings1, bearings2, vMatches21,
+                                          T21, vP3D, vbTriangulated,
+                                          max_epi_angle, max_reproj_angle, ransac_iters);
 }
 
 } // namespace ORB_SLAM3
