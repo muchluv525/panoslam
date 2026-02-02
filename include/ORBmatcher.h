@@ -86,6 +86,10 @@ namespace ORB_SLAM3
         // Project MapPoints into KeyFrame using a given Sim3 and search for duplicated MapPoints.
         int Fuse(KeyFrame* pKF, Sophus::Sim3f &Scw, const std::vector<MapPoint*> &vpPoints, float th, vector<MapPoint *> &vpReplacePoint);
 
+        // Robust matching between Frame and KeyFrame using brute-force + Essential RANSAC (stella_vslam-aligned)
+        // Used as fallback when BoW matching fails
+        int SearchByRobust(KeyFrame* pKF, Frame &F, std::vector<MapPoint*> &vpMapPointMatches);
+
     public:
 
         static const int TH_LOW;

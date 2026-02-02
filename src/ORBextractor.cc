@@ -1092,6 +1092,10 @@ namespace ORB_SLAM3
 
         Mat image = _image.getMat();
         assert(image.type() == CV_8UC1 );
+        
+        // Get mask if provided
+        Mat mask = _mask.getMat();
+        bool useMask = !mask.empty();
 
         // Pre-compute the scale pyramid
         ComputePyramid(image);
@@ -1099,6 +1103,28 @@ namespace ORB_SLAM3
         vector < vector<KeyPoint> > allKeypoints;
         ComputeKeyPointsOctTree(allKeypoints);
         //ComputeKeyPointsOld(allKeypoints);
+
+        // Apply mask: filter out keypoints in masked regions BEFORE computing descriptors
+        if(useMask) {
+            for (int level = 0; level < nlevels; ++level) {
+                vector<KeyPoint>& keypoints = allKeypoints[level];
+                float scale = mvScaleFactor[level];
+                vector<KeyPoint> filteredKeypoints;
+                filteredKeypoints.reserve(keypoints.size());
+                for (const auto& kp : keypoints) {
+                    // Scale keypoint to original image coordinates to check mask
+                    int px = cvRound(kp.pt.x * scale);
+                    int py = cvRound(kp.pt.y * scale);
+                    if(px >= 0 && px < mask.cols && py >= 0 && py < mask.rows) {
+                        if(mask.at<uchar>(py, px) == 0) {
+                            continue;  // Skip masked keypoints
+                        }
+                    }
+                    filteredKeypoints.push_back(kp);
+                }
+                keypoints = std::move(filteredKeypoints);
+            }
+        }
 
         Mat descriptors;
 

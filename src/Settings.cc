@@ -575,6 +575,27 @@ namespace ORB_SLAM3 {
 
         arucoID_ = readParameter<string>(fSettings,"Aruco.ID",found,false);
         if(!found) arucoID_.clear();
+
+        // --------------------
+        // Preprocessing mask rectangles
+        // --------------------
+        cv::FileNode maskNode = fSettings["Preprocessing.mask"];
+        if (!maskNode.empty() && maskNode.isSeq()) {
+            for (auto it = maskNode.begin(); it != maskNode.end(); ++it) {
+                cv::FileNode rectNode = *it;
+                if (rectNode.isSeq() && rectNode.size() == 4) {
+                    std::vector<float> rect(4);
+                    rect[0] = (float)rectNode[0];  // x0
+                    rect[1] = (float)rectNode[1];  // x1
+                    rect[2] = (float)rectNode[2];  // y0
+                    rect[3] = (float)rectNode[3];  // y1
+                    maskRects_.push_back(rect);
+                }
+            }
+            if (!maskRects_.empty()) {
+                std::cout << "Loaded " << maskRects_.size() << " mask rectangles" << std::endl;
+            }
+        }
     }
 
     void Settings::precomputeRectificationMaps() {

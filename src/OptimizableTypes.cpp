@@ -329,4 +329,459 @@ namespace ORB_SLAM3 {
         return os.good();
     }
 
+    // ==================== Equirectangular pixel-space edge implementations (Stella-vslam aligned) ====================
+
+    // Helper: Jacobian of equirectangular projection (stella-vslam aligned)
+    // Projection: theta = atan2(x,z), phi = -asin(y/L)
+    //             u = cols*(0.5 + theta/(2*PI)), v = rows*(0.5 - phi/PI)
+    // This returns d(pred)/d(Xc), i.e., d(u,v)/d(x,y,z)
+    static Eigen::Matrix<double, 2, 3> projectEquirectJac(const Eigen::Vector3d& Xc, double cols, double rows) {
+        const double x = Xc(0), y = Xc(1), z = Xc(2);
+        const double L = Xc.norm();
+        const double L2 = L * L;
+        const double xz2 = x * x + z * z;
+        
+        if (L < 1e-8 || xz2 < 1e-8) {
+            return Eigen::Matrix<double, 2, 3>::Zero();
+        }
+        
+        const double sqrt_xz2 = std::sqrt(xz2);
+        
+        Eigen::Matrix<double, 2, 3> J;
+        // du/d(x,y,z): d(cols*(0.5 + atan2(x,z)/(2*PI)))/d(x,y,z)
+        J(0, 0) = (cols / (2.0 * M_PI)) * z / xz2;
+        J(0, 1) = 0.0;
+        J(0, 2) = -(cols / (2.0 * M_PI)) * x / xz2;
+        
+        // dv/d(x,y,z): d(rows*(0.5 + asin(y/L)/PI))/d(x,y,z)
+        // v = rows*(0.5 - phi/PI) where phi = -asin(y/L)
+        // so v = rows*(0.5 + asin(y/L)/PI)
+        // d(asin(y/L))/d(y) = sqrt(x^2+z^2)/L^2  (positive)
+        // d(asin(y/L))/d(x) = -xy/(L^2*sqrt(x^2+z^2))  (negative when xy>0)
+        // d(asin(y/L))/d(z) = -yz/(L^2*sqrt(x^2+z^2))  (negative when yz>0)
+        J(1, 0) = -(rows / M_PI) * x * y / (L2 * sqrt_xz2);
+        J(1, 1) = (rows / M_PI) * sqrt_xz2 / L2;
+        J(1, 2) = -(rows / M_PI) * z * y / (L2 * sqrt_xz2);
+        
+        return J;
+    }
+
+    bool EdgeSE3ProjectEquirectOnlyPose::read(std::istream& is) {
+        for (int i = 0; i < 2; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j) information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectEquirectOnlyPose::write(std::ostream& os) const {
+        for (int i = 0; i < 2; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectEquirectOnlyPose::linearizeOplus() {
+        g2o::VertexSE3Expmap* vi = static_cast<g2o::VertexSE3Expmap*>(_vertices[0]);
+        Eigen::Vector3d Xc = vi->estimate().map(Xw);
+        
+        double x = Xc[0], y = Xc[1], z = Xc[2];
+        
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0, z, -y, 1.0, 0.0, 0.0,
+                    -z, 0.0, x, 0.0, 1.0, 0.0,
+                    y, -x, 0.0, 0.0, 0.0, 1.0;
+        
+        _jacobianOplusXi = -projectEquirectJac(Xc, cols, rows) * SE3deriv;
+    }
+
+    bool EdgeSE3ProjectEquirectOnlyPoseToBody::read(std::istream& is) {
+        for (int i = 0; i < 2; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j) information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectEquirectOnlyPoseToBody::write(std::ostream& os) const {
+        for (int i = 0; i < 2; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectEquirectOnlyPoseToBody::linearizeOplus() {
+        g2o::VertexSE3Expmap* vi = static_cast<g2o::VertexSE3Expmap*>(_vertices[0]);
+        g2o::SE3Quat T_lw(vi->estimate());
+        Eigen::Vector3d X_l = T_lw.map(Xw);
+        Eigen::Vector3d Xc = mTrl.map(X_l);
+        
+        double x = X_l[0], y = X_l[1], z = X_l[2];
+        
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0, z, -y, 1.0, 0.0, 0.0,
+                    -z, 0.0, x, 0.0, 1.0, 0.0,
+                    y, -x, 0.0, 0.0, 0.0, 1.0;
+        
+        _jacobianOplusXi = -projectEquirectJac(Xc, cols, rows) * mTrl.rotation().toRotationMatrix() * SE3deriv;
+    }
+
+    EdgeSE3ProjectEquirect::EdgeSE3ProjectEquirect()
+        : BaseBinaryEdge<2, Eigen::Vector2d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>() {
+    }
+
+    bool EdgeSE3ProjectEquirect::read(std::istream& is) {
+        for (int i = 0; i < 2; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j) information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectEquirect::write(std::ostream& os) const {
+        for (int i = 0; i < 2; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectEquirect::linearizeOplus() {
+        g2o::VertexSE3Expmap* vj = static_cast<g2o::VertexSE3Expmap*>(_vertices[1]);
+        g2o::SE3Quat T(vj->estimate());
+        g2o::VertexSBAPointXYZ* vi = static_cast<g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        Eigen::Vector3d xyz = vi->estimate();
+        Eigen::Vector3d Xc = T.map(xyz);
+        
+        double x = Xc[0], y = Xc[1], z = Xc[2];
+        
+        auto projJac = -projectEquirectJac(Xc, cols, rows);
+        
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0, z, -y, 1.0, 0.0, 0.0,
+                    -z, 0.0, x, 0.0, 1.0, 0.0,
+                    y, -x, 0.0, 0.0, 0.0, 1.0;
+        
+        _jacobianOplusXi = projJac * T.rotation().toRotationMatrix();
+        _jacobianOplusXj = projJac * SE3deriv;
+    }
+
+    EdgeSE3ProjectEquirectToBody::EdgeSE3ProjectEquirectToBody()
+        : BaseBinaryEdge<2, Eigen::Vector2d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>() {
+    }
+
+    bool EdgeSE3ProjectEquirectToBody::read(std::istream& is) {
+        for (int i = 0; i < 2; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j) information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectEquirectToBody::write(std::ostream& os) const {
+        for (int i = 0; i < 2; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectEquirectToBody::linearizeOplus() {
+        g2o::VertexSE3Expmap* vj = static_cast<g2o::VertexSE3Expmap*>(_vertices[1]);
+        g2o::SE3Quat T(vj->estimate());
+        g2o::VertexSBAPointXYZ* vi = static_cast<g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        Eigen::Vector3d xyz = vi->estimate();
+        Eigen::Vector3d X_l = T.map(xyz);
+        Eigen::Vector3d Xc = mTrl.map(X_l);
+        
+        double x = X_l[0], y = X_l[1], z = X_l[2];
+        
+        auto projJac = -projectEquirectJac(Xc, cols, rows);
+        Eigen::Matrix3d Rrl = mTrl.rotation().toRotationMatrix();
+        
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0, z, -y, 1.0, 0.0, 0.0,
+                    -z, 0.0, x, 0.0, 1.0, 0.0,
+                    y, -x, 0.0, 0.0, 0.0, 1.0;
+        
+        _jacobianOplusXi = projJac * Rrl * T.rotation().toRotationMatrix();
+        _jacobianOplusXj = projJac * Rrl * SE3deriv;
+    }
+
+    // ==================== Bearing-based edge implementations (deprecated) ====================
+
+    bool EdgeSE3ProjectBearingOnlyPose::read(std::istream& is) {
+        for (int i = 0; i < 3; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j)
+                    information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectBearingOnlyPose::write(std::ostream& os) const {
+        for (int i = 0; i < 3; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectBearingOnlyPose::linearizeOplus() {
+        g2o::VertexSE3Expmap* vi = static_cast<g2o::VertexSE3Expmap*>(_vertices[0]);
+        Eigen::Vector3d Xc = vi->estimate().map(Xw);
+
+        double x = Xc[0];
+        double y = Xc[1];
+        double z = Xc[2];
+        double norm = Xc.norm();
+
+        if (norm < 1e-8) {
+            _jacobianOplusXi.setZero();
+            return;
+        }
+
+        // SE3 perturbation derivative: d(Xc)/d(delta_xi)
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0,  z,   -y, 1.0, 0.0, 0.0,
+                    -z,  0.0,   x, 0.0, 1.0, 0.0,
+                     y,   -x, 0.0, 0.0, 0.0, 1.0;
+
+        // Normalization Jacobian: d(b)/d(Xc) = (I - b*b^T) / ||Xc||
+        Eigen::Vector3d b_pred = Xc / norm;
+        Eigen::Matrix3d Jnorm = (Eigen::Matrix3d::Identity() - b_pred * b_pred.transpose()) / norm;
+
+        // Tangent plane projection: d(e)/d(b) = (I - b_obs*b_obs^T)[:2,:]
+        const Eigen::Vector3d& b_obs = _measurement;
+        Eigen::Matrix3d P = Eigen::Matrix3d::Identity() - b_obs * b_obs.transpose();
+        Eigen::Matrix<double, 2, 3> JprojTangent = P.topRows<2>();
+
+        // Chain rule
+        _jacobianOplusXi = JprojTangent * Jnorm * SE3deriv;
+    }
+
+    bool EdgeSE3ProjectBearingOnlyPoseToBody::read(std::istream& is) {
+        for (int i = 0; i < 3; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j)
+                    information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectBearingOnlyPoseToBody::write(std::ostream& os) const {
+        for (int i = 0; i < 3; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectBearingOnlyPoseToBody::linearizeOplus() {
+        g2o::VertexSE3Expmap* vi = static_cast<g2o::VertexSE3Expmap*>(_vertices[0]);
+        g2o::SE3Quat T_lw(vi->estimate());
+        Eigen::Vector3d X_l = T_lw.map(Xw);
+        Eigen::Vector3d Xc = mTrl.map(X_l);
+
+        double x_l = X_l[0];
+        double y_l = X_l[1];
+        double z_l = X_l[2];
+        double norm = Xc.norm();
+
+        if (norm < 1e-8) {
+            _jacobianOplusXi.setZero();
+            return;
+        }
+
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0, z_l,  -y_l, 1.0, 0.0, 0.0,
+                   -z_l, 0.0,   x_l, 0.0, 1.0, 0.0,
+                    y_l, -x_l,  0.0, 0.0, 0.0, 1.0;
+
+        Eigen::Vector3d b_pred = Xc / norm;
+        Eigen::Matrix3d Jnorm = (Eigen::Matrix3d::Identity() - b_pred * b_pred.transpose()) / norm;
+
+        const Eigen::Vector3d& b_obs = _measurement;
+        Eigen::Matrix3d P = Eigen::Matrix3d::Identity() - b_obs * b_obs.transpose();
+        Eigen::Matrix<double, 2, 3> JprojTangent = P.topRows<2>();
+
+        _jacobianOplusXi = JprojTangent * Jnorm * mTrl.rotation().toRotationMatrix() * SE3deriv;
+    }
+
+    EdgeSE3ProjectBearing::EdgeSE3ProjectBearing()
+        : BaseBinaryEdge<2, Eigen::Vector3d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>() {
+    }
+
+    bool EdgeSE3ProjectBearing::read(std::istream& is) {
+        for (int i = 0; i < 3; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j)
+                    information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectBearing::write(std::ostream& os) const {
+        for (int i = 0; i < 3; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectBearing::linearizeOplus() {
+        g2o::VertexSE3Expmap* vPose = static_cast<g2o::VertexSE3Expmap*>(_vertices[1]);
+        g2o::VertexSBAPointXYZ* vPoint = static_cast<g2o::VertexSBAPointXYZ*>(_vertices[0]);
+
+        Eigen::Vector3d Pw = vPoint->estimate();
+        g2o::SE3Quat T(vPose->estimate());
+        Eigen::Vector3d Xc = T.map(Pw);
+
+        double x = Xc[0];
+        double y = Xc[1];
+        double z = Xc[2];
+        double norm = Xc.norm();
+
+        if (norm < 1e-8) {
+            _jacobianOplusXi.setZero();
+            _jacobianOplusXj.setZero();
+            return;
+        }
+
+        Eigen::Vector3d b_pred = Xc / norm;
+        Eigen::Matrix3d Jnorm = (Eigen::Matrix3d::Identity() - b_pred * b_pred.transpose()) / norm;
+
+        const Eigen::Vector3d& b_obs = _measurement;
+        Eigen::Matrix3d P = Eigen::Matrix3d::Identity() - b_obs * b_obs.transpose();
+        Eigen::Matrix<double, 2, 3> JprojTangent = P.topRows<2>();
+
+        // Jacobian w.r.t. point: d(Xc)/d(Pw) = R
+        _jacobianOplusXi = JprojTangent * Jnorm * T.rotation().toRotationMatrix();
+
+        // Jacobian w.r.t. pose
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0,  z,   -y, 1.0, 0.0, 0.0,
+                    -z,  0.0,   x, 0.0, 1.0, 0.0,
+                     y,   -x, 0.0, 0.0, 0.0, 1.0;
+        _jacobianOplusXj = JprojTangent * Jnorm * SE3deriv;
+    }
+
+    EdgeSE3ProjectBearingToBody::EdgeSE3ProjectBearingToBody()
+        : BaseBinaryEdge<2, Eigen::Vector3d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>() {
+    }
+
+    bool EdgeSE3ProjectBearingToBody::read(std::istream& is) {
+        for (int i = 0; i < 3; i++) {
+            is >> _measurement[i];
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                is >> information()(i, j);
+                if (i != j)
+                    information()(j, i) = information()(i, j);
+            }
+        return true;
+    }
+
+    bool EdgeSE3ProjectBearingToBody::write(std::ostream& os) const {
+        for (int i = 0; i < 3; i++) {
+            os << measurement()[i] << " ";
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = i; j < 2; j++) {
+                os << " " << information()(i, j);
+            }
+        return os.good();
+    }
+
+    void EdgeSE3ProjectBearingToBody::linearizeOplus() {
+        g2o::VertexSE3Expmap* vPose = static_cast<g2o::VertexSE3Expmap*>(_vertices[1]);
+        g2o::VertexSBAPointXYZ* vPoint = static_cast<g2o::VertexSBAPointXYZ*>(_vertices[0]);
+
+        Eigen::Vector3d Pw = vPoint->estimate();
+        g2o::SE3Quat T_lw(vPose->estimate());
+        g2o::SE3Quat T_rw = mTrl * T_lw;
+        Eigen::Vector3d X_l = T_lw.map(Pw);
+        Eigen::Vector3d Xc = mTrl.map(X_l);
+
+        double x_l = X_l[0];
+        double y_l = X_l[1];
+        double z_l = X_l[2];
+        double norm = Xc.norm();
+
+        if (norm < 1e-8) {
+            _jacobianOplusXi.setZero();
+            _jacobianOplusXj.setZero();
+            return;
+        }
+
+        Eigen::Vector3d b_pred = Xc / norm;
+        Eigen::Matrix3d Jnorm = (Eigen::Matrix3d::Identity() - b_pred * b_pred.transpose()) / norm;
+
+        const Eigen::Vector3d& b_obs = _measurement;
+        Eigen::Matrix3d P = Eigen::Matrix3d::Identity() - b_obs * b_obs.transpose();
+        Eigen::Matrix<double, 2, 3> JprojTangent = P.topRows<2>();
+
+        // Jacobian w.r.t. point
+        _jacobianOplusXi = JprojTangent * Jnorm * T_rw.rotation().toRotationMatrix();
+
+        // Jacobian w.r.t. pose
+        Eigen::Matrix<double, 3, 6> SE3deriv;
+        SE3deriv << 0.0, z_l,  -y_l, 1.0, 0.0, 0.0,
+                   -z_l, 0.0,   x_l, 0.0, 1.0, 0.0,
+                    y_l, -x_l,  0.0, 0.0, 0.0, 1.0;
+        _jacobianOplusXj = JprojTangent * Jnorm * mTrl.rotation().toRotationMatrix() * SE3deriv;
+    }
+
 }

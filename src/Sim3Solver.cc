@@ -25,11 +25,17 @@
 
 #include "KeyFrame.h"
 #include "ORBmatcher.h"
+#include "CameraModels/GeometricCamera.h"
 
 #include "Thirdparty/DBoW2/DUtils/Random.h"
 
 namespace ORB_SLAM3
 {
+
+// stella_vslam aligned: helper to detect equirectangular camera
+static inline bool IsEquirect(const GeometricCamera* cam) {
+    return cam && cam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR;
+}
 
 
 Sim3Solver::Sim3Solver(KeyFrame *pKF1, KeyFrame *pKF2, const vector<MapPoint *> &vpMatched12, const bool bFixScale,
@@ -419,14 +425,37 @@ void Sim3Solver::CheckInliers()
     Project(mvX3Dc1,vP1im2,mT21i,pCamera2);
 
     mnInliersi=0;
+    
+    // stella_vslam aligned: detect equirectangular cameras for pixel-space error
+    const bool isEquirect1 = IsEquirect(pCamera1);
+    const bool isEquirect2 = IsEquirect(pCamera2);
+    
+    // Get image dimensions for wrap-around handling
+    const float imgWidth1 = (mpKF1) ? static_cast<float>(mpKF1->mnMaxX - mpKF1->mnMinX) : 0.f;
+    const float imgWidth2 = (mpKF2) ? static_cast<float>(mpKF2->mnMaxX - mpKF2->mnMinX) : 0.f;
 
     for(size_t i=0; i<mvP1im1.size(); i++)
     {
+        float err1, err2;
+        
+        // Stella-vslam aligned: use pixel-space error for all cameras
         Eigen::Vector2f dist1 = mvP1im1[i] - vP2im1[i];
         Eigen::Vector2f dist2 = vP1im2[i] - mvP2im2[i];
+        
+        // Handle wrap-around for equirectangular cameras
+        if(isEquirect1 && imgWidth1 > 0.f)
+        {
+            if(dist1(0) > imgWidth1 / 2.f) dist1(0) -= imgWidth1;
+            if(dist1(0) < -imgWidth1 / 2.f) dist1(0) += imgWidth1;
+        }
+        if(isEquirect2 && imgWidth2 > 0.f)
+        {
+            if(dist2(0) > imgWidth2 / 2.f) dist2(0) -= imgWidth2;
+            if(dist2(0) < -imgWidth2 / 2.f) dist2(0) += imgWidth2;
+        }
 
-        const float err1 = dist1.dot(dist1);
-        const float err2 = dist2.dot(dist2);
+        err1 = dist1.dot(dist1);
+        err2 = dist2.dot(dist2);
 
         if(err1<mvnMaxError1[i] && err2<mvnMaxError2[i])
         {

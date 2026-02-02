@@ -129,6 +129,73 @@ inline void OrthonormalBasisFromAxis(const Eigen::Vector3f &a_unit, Eigen::Vecto
     v.normalize();
 }
 
+// stella_vslam aligned: bearing-based triangulation for equirectangular cameras
+// Solves for closest point between two rays using perpendicularity conditions
+// b1_c1, b2_c2: unit bearing vectors in respective camera coordinates
+// Tcw1, Tcw2: camera-to-world transforms (3x4)
+// Returns 3D point in world coordinates
+inline bool TriangulateBearings(const Eigen::Vector3f &b1_c1,
+                                const Eigen::Vector3f &b2_c2,
+                                const Eigen::Matrix<float,3,4> &Tcw1,
+                                const Eigen::Matrix<float,3,4> &Tcw2,
+                                Eigen::Vector3f &x3D_w)
+{
+    // Extract rotation and translation from Tcw (camera-to-world)
+    // Note: Tcw is actually Twc format in our usage (world-to-camera would be inverse)
+    // Let's be careful: eigTcw1 = sophTcw1.matrix3x4() where sophTcw = GetPose() returns Tcw
+    // So Tcw * [Xw; 1] = Xc, meaning Rcw * Xw + tcw = Xc
+    // We need camera centers in world: Ow = -Rcw.T * tcw
+    
+    const Eigen::Matrix3f Rcw1 = Tcw1.block<3,3>(0,0);
+    const Eigen::Vector3f tcw1 = Tcw1.col(3);
+    const Eigen::Matrix3f Rwc1 = Rcw1.transpose();
+    const Eigen::Vector3f Ow1 = -Rwc1 * tcw1;
+    
+    const Eigen::Matrix3f Rcw2 = Tcw2.block<3,3>(0,0);
+    const Eigen::Vector3f tcw2 = Tcw2.col(3);
+    const Eigen::Matrix3f Rwc2 = Rcw2.transpose();
+    const Eigen::Vector3f Ow2 = -Rwc2 * tcw2;
+    
+    // Transform bearing vectors to world coordinates
+    const Eigen::Vector3f d1 = (Rwc1 * b1_c1).normalized();
+    const Eigen::Vector3f d2 = (Rwc2 * b2_c2).normalized();
+    
+    // Solve for ray intersection: find s,t such that |P1 - P2| is minimized
+    // P1 = Ow1 + s*d1, P2 = Ow2 + t*d2
+    // Using perpendicularity: (P1-P2)·d1 = 0, (P1-P2)·d2 = 0
+    
+    const float d1d1 = d1.dot(d1);  // = 1 (unit vector)
+    const float d2d2 = d2.dot(d2);  // = 1 (unit vector)
+    const float d1d2 = d1.dot(d2);
+    
+    // Matrix: [d1d1, -d1d2] [s]   [d1·(Ow2-Ow1)]
+    //         [d1d2, -d2d2] [t] = [d2·(Ow2-Ow1)]
+    Eigen::Matrix2f M;
+    M(0,0) = d1d1;  M(0,1) = -d1d2;
+    M(1,0) = d1d2;  M(1,1) = -d2d2;
+    
+    const float det = M.determinant();
+    if (std::fabs(det) < 1e-8f) return false;  // Parallel rays
+    
+    const Eigen::Vector3f delta = Ow2 - Ow1;
+    Eigen::Vector2f rhs;
+    rhs(0) = d1.dot(delta);
+    rhs(1) = d2.dot(delta);
+    
+    const Eigen::Vector2f st = M.inverse() * rhs;
+    const float s = st(0);
+    const float t = st(1);
+    
+    const Eigen::Vector3f P1 = Ow1 + s * d1;
+    const Eigen::Vector3f P2 = Ow2 + t * d2;
+    
+    x3D_w = 0.5f * (P1 + P2);
+    
+    if (!std::isfinite(x3D_w.x()) || !std::isfinite(x3D_w.y()) || !std::isfinite(x3D_w.z())) 
+        return false;
+    
+    return true;
+}
 
 inline bool FitAxisFromLocalMapPointsCylinderDir(const std::vector<KeyFrame*> &vKFs,
                                                  Eigen::Vector3f &a_unit)
@@ -1323,11 +1390,26 @@ void LocalMapping::CreateNewMapPoints()
         }
         else
         {
-            const float medianDepthKF2 = pKF2->ComputeSceneMedianDepth(2);
-            const float ratioBaselineDepth = baseline/medianDepthKF2;
-
-            if(ratioBaselineDepth<0.01)
-                continue;
+            const bool isEquirectCam = (mpCurrentKeyFrame->mpCamera && 
+                mpCurrentKeyFrame->mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+            
+            if(isEquirectCam)
+            {
+                // Equirectangular: use very small minimum baseline
+                // Rely on reprojection error and parallax checks for quality control
+                const float minBaseline = 0.001f;  // 1mm minimum
+                if(baseline < minBaseline)
+                    continue;
+            }
+            else
+            {
+                const float medianDepthKF2 = pKF2->ComputeSceneMedianDepth(2);
+                if(medianDepthKF2 <= 0)
+                    continue;
+                const float ratioBaselineDepth = baseline/medianDepthKF2;
+                if(ratioBaselineDepth < 0.01f)
+                    continue;
+            }
         }
 
         // Search matches that fullfil epipolar constraint
@@ -1450,10 +1532,30 @@ void LocalMapping::CreateNewMapPoints()
 
             bool goodProj = false;
             bool bPointStereo = false;
-            if(cosParallaxRays<cosParallaxStereo && cosParallaxRays>0 && (bStereo1 || bStereo2 ||
-                                                                          (cosParallaxRays<0.9996 && mbInertial) || (cosParallaxRays<0.9998 && !mbInertial)))
+            
+            // stella_vslam aligned: relax parallax check for equirectangular
+            const bool isEquirect = (pCamera1 && pCamera1->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+            // For equirect: use same threshold as initialization (0.1°)
+            // cos(0.1°) ≈ 0.999998, cos(0.2°) ≈ 0.999994
+            const float cosParallaxThr = isEquirect ? 0.999998f : (mbInertial ? 0.9996f : 0.9998f);
+            // For equirect: allow back-facing (cos < 0), check |cos| < threshold
+            const bool parallaxOK = isEquirect ? (std::fabs(cosParallaxRays) < cosParallaxThr)
+                                               : (cosParallaxRays > 0 && cosParallaxRays < cosParallaxThr);
+            
+            if(cosParallaxRays<cosParallaxStereo && (bStereo1 || bStereo2 || parallaxOK))
             {
-                goodProj = GeometricTools::Triangulate(xn1, xn2, eigTcw1, eigTcw2, x3D);
+                // stella_vslam aligned: use bearing-based triangulation for equirectangular
+                // DLT (GeometricTools::Triangulate) expects normalized image coords (x/z, y/z, 1)
+                // but equirect unprojectEig returns bearing vectors with arbitrary z
+                if(isEquirect)
+                {
+                    // Use bearing-based triangulation (ray intersection in world coords)
+                    goodProj = TriangulateBearings(xn1, xn2, eigTcw1, eigTcw2, x3D);
+                }
+                else
+                {
+                    goodProj = GeometricTools::Triangulate(xn1, xn2, eigTcw1, eigTcw2, x3D);
+                }
                 if(!goodProj)
                     continue;
             }
@@ -1481,12 +1583,16 @@ void LocalMapping::CreateNewMapPoints()
                 continue;
 
             //Check triangulation in front of cameras
+            // stella_vslam aligned: skip positive depth check for equirectangular (360° FOV)
+            const bool isEquirect1 = (pCamera1 && pCamera1->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+            const bool isEquirect2 = (pCamera2 && pCamera2->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+            
             float z1 = Rcw1.row(2).dot(x3D) + tcw1(2);
-            if(z1<=0)
+            if(!isEquirect1 && z1<=0)
                 continue;
 
             float z2 = Rcw2.row(2).dot(x3D) + tcw2(2);
-            if(z2<=0)
+            if(!isEquirect2 && z2<=0)
                 continue;
 
             //Check reprojection error in first keyframe
@@ -1497,13 +1603,38 @@ void LocalMapping::CreateNewMapPoints()
 
             if(!bStereo1)
             {
-                cv::Point2f uv1 = pCamera1->project(cv::Point3f(x1,y1,z1));
-                float errX1 = uv1.x - kp1.pt.x;
-                float errY1 = uv1.y - kp1.pt.y;
-
-                if((errX1*errX1+errY1*errY1)>5.991*sigmaSquare1)
-                    continue;
-
+                // stella_vslam aligned: use bearing angle error for equirectangular
+                // This matches the initialization phase (TwoViewReconstruction) exactly
+                if(isEquirect1)
+                {
+                    // Compute bearing angle error (same as BearingReprojAngle in init)
+                    Eigen::Vector3f X_c1(x1, y1, z1);
+                    const float norm1 = X_c1.norm();
+                    if(norm1 < 1e-8f) continue;
+                    Eigen::Vector3f b_proj = X_c1 / norm1;
+                    Eigen::Vector3f b_obs = pCamera1->unprojectEig(kp1.pt);
+                    const float b_obs_norm = b_obs.norm();
+                    if(b_obs_norm > 1e-8f) b_obs /= b_obs_norm;
+                    
+                    float cos_err = b_proj.dot(b_obs);
+                    cos_err = std::min(1.0f, std::max(-1.0f, cos_err));
+                    const float angle_err = std::acos(cos_err);
+                    
+                    // Threshold: 2° * sqrt(sigmaSquare) to match initialization
+                    // reproj_err_thr in init = 2.0 * M_PI / 180.0 ≈ 0.035 rad
+                    const float angle_thr = 2.0f * static_cast<float>(M_PI) / 180.0f * 
+                                           std::sqrt(std::max(sigmaSquare1, 1.0f));
+                    if(angle_err > angle_thr)
+                        continue;
+                }
+                else
+                {
+                    cv::Point2f uv1 = pCamera1->project(cv::Point3f(x1,y1,z1));
+                    float errX1 = uv1.x - kp1.pt.x;
+                    float errY1 = uv1.y - kp1.pt.y;
+                    if((errX1*errX1+errY1*errY1)>5.991*sigmaSquare1)
+                        continue;
+                }
             }
             else
             {
@@ -1524,11 +1655,36 @@ void LocalMapping::CreateNewMapPoints()
             const float invz2 = 1.0/z2;
             if(!bStereo2)
             {
-                cv::Point2f uv2 = pCamera2->project(cv::Point3f(x2,y2,z2));
-                float errX2 = uv2.x - kp2.pt.x;
-                float errY2 = uv2.y - kp2.pt.y;
-                if((errX2*errX2+errY2*errY2)>5.991*sigmaSquare2)
-                    continue;
+                // stella_vslam aligned: use bearing angle error for equirectangular
+                if(isEquirect2)
+                {
+                    // Compute bearing angle error (same as BearingReprojAngle in init)
+                    Eigen::Vector3f X_c2(x2, y2, z2);
+                    const float norm2 = X_c2.norm();
+                    if(norm2 < 1e-8f) continue;
+                    Eigen::Vector3f b_proj = X_c2 / norm2;
+                    Eigen::Vector3f b_obs = pCamera2->unprojectEig(kp2.pt);
+                    const float b_obs_norm = b_obs.norm();
+                    if(b_obs_norm > 1e-8f) b_obs /= b_obs_norm;
+                    
+                    float cos_err = b_proj.dot(b_obs);
+                    cos_err = std::min(1.0f, std::max(-1.0f, cos_err));
+                    const float angle_err = std::acos(cos_err);
+                    
+                    // Threshold: 2° * sqrt(sigmaSquare) to match initialization
+                    const float angle_thr = 2.0f * static_cast<float>(M_PI) / 180.0f * 
+                                           std::sqrt(std::max(sigmaSquare2, 1.0f));
+                    if(angle_err > angle_thr)
+                        continue;
+                }
+                else
+                {
+                    cv::Point2f uv2 = pCamera2->project(cv::Point3f(x2,y2,z2));
+                    float errX2 = uv2.x - kp2.pt.x;
+                    float errY2 = uv2.y - kp2.pt.y;
+                    if((errX2*errX2+errY2*errY2)>5.991*sigmaSquare2)
+                        continue;
+                }
             }
             else
             {
@@ -1558,8 +1714,14 @@ void LocalMapping::CreateNewMapPoints()
             const float ratioDist = dist2/dist1;
             const float ratioOctave = mpCurrentKeyFrame->mvScaleFactors[kp1.octave]/pKF2->mvScaleFactors[kp2.octave];
 
-            if(ratioDist*ratioFactor<ratioOctave || ratioDist>ratioOctave*ratioFactor)
-                continue;
+            // stella_vslam aligned: skip scale consistency check for equirectangular
+            // This check assumes perspective projection (feature scale ~ 1/depth)
+            // which doesn't hold for 360° panoramic cameras
+            if(!isEquirect1 && !isEquirect2)
+            {
+                if(ratioDist*ratioFactor<ratioOctave || ratioDist>ratioOctave*ratioFactor)
+                    continue;
+            }
 
             // Triangulation is succesfull
             MapPoint* pMP = new MapPoint(x3D, mpCurrentKeyFrame, mpAtlas->GetCurrentMap());
@@ -1579,7 +1741,7 @@ void LocalMapping::CreateNewMapPoints()
             mpAtlas->AddMapPoint(pMP);
             mlpRecentAddedMapPoints.push_back(pMP);
         }
-    }    
+    }
 }
 
 void LocalMapping::SearchInNeighbors()

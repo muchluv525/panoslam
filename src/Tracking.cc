@@ -2195,7 +2195,7 @@ void Tracking::Track()
             MonocularInitialization();
         }
 
-        //mpFrameDrawer->Update(this);
+        mpFrameDrawer->Update(this);
 
         if(mState!=OK) // If rightly initialized, mState=OK
         {
@@ -2241,6 +2241,9 @@ void Tracking::Track()
                     bOK = TrackWithMotionModel();
                     if(!bOK)
                         bOK = TrackReferenceKeyFrame();
+                    // stella_vslam-aligned: robust matching fallback
+                    if(!bOK)
+                        bOK = TrackByRobustMatching();
                 }
 
 
@@ -2814,12 +2817,11 @@ void Tracking::MonocularInitialization()
 void Tracking::CreateInitialMapMonocular()
 {
     // Create KeyFrames
-    KeyFrame* pKFini = new KeyFrame(mInitialFrame,mpAtlas->GetCurrentMap(),mpKeyFrameDB);
-    KeyFrame* pKFcur = new KeyFrame(mCurrentFrame,mpAtlas->GetCurrentMap(),mpKeyFrameDB);
+    KeyFrame* pKFini = new KeyFrame(mInitialFrame, mpAtlas->GetCurrentMap(), mpKeyFrameDB);
+    KeyFrame* pKFcur = new KeyFrame(mCurrentFrame, mpAtlas->GetCurrentMap(), mpKeyFrameDB);
 
     if(mSensor == System::IMU_MONOCULAR)
         pKFini->mpImuPreintegrated = (IMU::Preintegrated*)(NULL);
-
 
     pKFini->ComputeBoW();
     pKFcur->ComputeBoW();
@@ -2828,53 +2830,84 @@ void Tracking::CreateInitialMapMonocular()
     mpAtlas->AddKeyFrame(pKFini);
     mpAtlas->AddKeyFrame(pKFcur);
 
-    for(size_t i=0; i<mvIniMatches.size();i++)
+    // Create MapPoints
+    for(size_t i = 0; i < mvIniMatches.size(); i++)
     {
-        if(mvIniMatches[i]<0)
+        if(mvIniMatches[i] < 0)
             continue;
 
-        //Create MapPoint.
         Eigen::Vector3f worldPos;
         worldPos << mvIniP3D[i].x, mvIniP3D[i].y, mvIniP3D[i].z;
-        MapPoint* pMP = new MapPoint(worldPos,pKFcur,mpAtlas->GetCurrentMap());
 
-        pKFini->AddMapPoint(pMP,i);
-        pKFcur->AddMapPoint(pMP,mvIniMatches[i]);
+        // IMPORTANT: this constructor must exist in MapPoint.h (see part B below)
+        MapPoint* pMP = new MapPoint(worldPos, pKFcur, mpAtlas->GetCurrentMap());
 
-        pMP->AddObservation(pKFini,i);
-        pMP->AddObservation(pKFcur,mvIniMatches[i]);
+        pKFini->AddMapPoint(pMP, i);
+        pKFcur->AddMapPoint(pMP, mvIniMatches[i]);
+
+        pMP->AddObservation(pKFini, i);
+        pMP->AddObservation(pKFcur, mvIniMatches[i]);
 
         pMP->ComputeDistinctiveDescriptors();
         pMP->UpdateNormalAndDepth();
 
-        //Fill Current Frame structure
+        // Fill Current Frame structure
         mCurrentFrame.mvpMapPoints[mvIniMatches[i]] = pMP;
         mCurrentFrame.mvbOutlier[mvIniMatches[i]] = false;
 
-        //Add to Map
+        // Add to Map
         mpAtlas->AddMapPoint(pMP);
     }
-
 
     // Update Connections
     pKFini->UpdateConnections();
     pKFcur->UpdateConnections();
 
-    std::set<MapPoint*> sMPs;
-    sMPs = pKFini->GetMapPoints();
+    Verbose::PrintMess("New Map created with " + to_string(mpAtlas->MapPointsInMap()) + " points",
+                       Verbose::VERBOSITY_QUIET);
 
-    // Bundle Adjustment
-    Verbose::PrintMess("New Map created with " + to_string(mpAtlas->MapPointsInMap()) + " points", Verbose::VERBOSITY_QUIET);
-    Optimizer::GlobalBundleAdjustemnt(mpAtlas->GetCurrentMap(),20);
+    // ---- pano flags ----
+    const bool is_pano = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
 
+    // Now with bearing-based edges, global BA works for equirectangular cameras
+    Optimizer::GlobalBundleAdjustemnt(mpAtlas->GetCurrentMap(), 20);
+
+    // ORB-SLAM3 default: median depth uses camera Z (invalid for 360 pano)
     float medianDepth = pKFini->ComputeSceneMedianDepth(2);
+
+    // For pano: replace by median RANGE in cam coords
+    if(is_pano)
+    {
+        std::vector<float> ranges;
+        ranges.reserve(pKFini->GetMapPointMatches().size());
+
+        const Sophus::SE3f Tcw_ini = pKFini->GetPose(); // world->cam
+        const auto vpMPs = pKFini->GetMapPointMatches();
+        for(auto* pMP : vpMPs)
+        {
+            if(!pMP || pMP->isBad()) continue;
+            const Eigen::Vector3f Pw = pMP->GetWorldPos();
+            const Eigen::Vector3f Pc = Tcw_ini * Pw;
+            const float r = Pc.norm();
+            if(std::isfinite(r) && r > 1e-6f) ranges.push_back(r);
+        }
+
+        if(!ranges.empty())
+        {
+            const size_t mid = ranges.size()/2;
+            std::nth_element(ranges.begin(), ranges.begin()+mid, ranges.end());
+            medianDepth = ranges[mid];
+        }
+    }
+
     float invMedianDepth;
     if(mSensor == System::IMU_MONOCULAR)
-        invMedianDepth = 4.0f/medianDepth; // 4.0f
+        invMedianDepth = 4.0f/medianDepth;
     else
         invMedianDepth = 1.0f/medianDepth;
 
-    if(medianDepth<0 || pKFcur->TrackedMapPoints(1)<50) // TODO Check, originally 100 tracks
+    const int minTracked = is_pano ? 30 : 50;
+    if(medianDepth <= 0.f || pKFcur->TrackedMapPoints(1) < minTracked)
     {
         Verbose::PrintMess("Wrong initialization, reseting...", Verbose::VERBOSITY_QUIET);
         mpSystem->ResetActiveMap();
@@ -2887,65 +2920,34 @@ void Tracking::CreateInitialMapMonocular()
     pKFcur->SetPose(Tc2w);
 
     // Scale points
-    vector<MapPoint*> vpAllMapPoints = pKFini->GetMapPointMatches();
-    for(size_t iMP=0; iMP<vpAllMapPoints.size(); iMP++)
+    std::vector<MapPoint*> vpAllMapPoints = pKFini->GetMapPointMatches();
+    for(size_t iMP = 0; iMP < vpAllMapPoints.size(); iMP++)
     {
-        if(vpAllMapPoints[iMP])
+        MapPoint* pMP = vpAllMapPoints[iMP];
+        if(pMP)
         {
-            MapPoint* pMP = vpAllMapPoints[iMP];
-            pMP->SetWorldPos(pMP->GetWorldPos()*invMedianDepth);
-            pMP->UpdateNormalAndDepth();
+            pMP->SetWorldPos(pMP->GetWorldPos() * invMedianDepth);
         }
     }
 
-    if (mSensor == System::IMU_MONOCULAR)
-    {
-        pKFcur->mPrevKF = pKFini;
-        pKFini->mNextKF = pKFcur;
-        pKFcur->mpImuPreintegrated = mpImuPreintegratedFromLastKF;
-
-        mpImuPreintegratedFromLastKF = new IMU::Preintegrated(pKFcur->mpImuPreintegrated->GetUpdatedBias(),pKFcur->mImuCalib);
-    }
-
-
     mpLocalMapper->InsertKeyFrame(pKFini);
     mpLocalMapper->InsertKeyFrame(pKFcur);
-    mpLocalMapper->mFirstTs=pKFcur->mTimeStamp;
 
     mCurrentFrame.SetPose(pKFcur->GetPose());
-    mnLastKeyFrameId=mCurrentFrame.mnId;
+    mnLastKeyFrameId = mCurrentFrame.mnId;
     mpLastKeyFrame = pKFcur;
-    //mnLastRelocFrameId = mInitialFrame.mnId;
 
     mvpLocalKeyFrames.push_back(pKFcur);
     mvpLocalKeyFrames.push_back(pKFini);
-    mvpLocalMapPoints=mpAtlas->GetAllMapPoints();
+    mvpLocalMapPoints = mpAtlas->GetAllMapPoints();
     mpReferenceKF = pKFcur;
     mCurrentFrame.mpReferenceKF = pKFcur;
 
-    // Compute here initial velocity
-    vector<KeyFrame*> vKFs = mpAtlas->GetAllKeyFrames();
-
-    Sophus::SE3f deltaT = vKFs.back()->GetPose() * vKFs.front()->GetPoseInverse();
-    mbVelocity = false;
-    Eigen::Vector3f phi = deltaT.so3().log();
-
-    double aux = (mCurrentFrame.mTimeStamp-mLastFrame.mTimeStamp)/(mCurrentFrame.mTimeStamp-mInitialFrame.mTimeStamp);
-    phi *= aux;
-
-    mLastFrame = Frame(mCurrentFrame);
-
     mpAtlas->SetReferenceMapPoints(mvpLocalMapPoints);
-
-    mpMapDrawer->SetCurrentCameraPose(pKFcur->GetPose());
-
     mpAtlas->GetCurrentMap()->mvpKeyFrameOrigins.push_back(pKFini);
 
-    mState=OK;
-
-    initID = pKFcur->mnId;
+    mState = OK;
 }
-
 
 void Tracking::CreateMapInAtlas()
 {
@@ -3064,6 +3066,53 @@ bool Tracking::TrackReferenceKeyFrame()
         return true;
     else
         return nmatchesMap>=10;
+}
+
+// stella_vslam-aligned: Robust matching fallback using brute-force + Essential RANSAC
+bool Tracking::TrackByRobustMatching()
+{
+    if(!mpReferenceKF)
+        return false;
+    
+    ORBmatcher matcher(0.8, true);
+    vector<MapPoint*> vpMapPointMatches;
+    
+    int nmatches = matcher.SearchByRobust(mpReferenceKF, mCurrentFrame, vpMapPointMatches);
+    
+    if(nmatches < 15)
+    {
+        cout << "TRACK_ROBUST: Less than 15 matches (" << nmatches << ")!!\n";
+        return false;
+    }
+    
+    cout << "TRACK_ROBUST: Found " << nmatches << " robust matches\n";
+    
+    mCurrentFrame.mvpMapPoints = vpMapPointMatches;
+    mCurrentFrame.SetPose(mLastFrame.GetPose());
+    
+    // Pose optimization
+    Optimizer::PoseOptimization(&mCurrentFrame);
+    
+    // Discard outliers
+    int nmatchesMap = 0;
+    for(int i = 0; i < mCurrentFrame.N; i++)
+    {
+        if(mCurrentFrame.mvpMapPoints[i])
+        {
+            if(mCurrentFrame.mvbOutlier[i])
+            {
+                MapPoint* pMP = mCurrentFrame.mvpMapPoints[i];
+                mCurrentFrame.mvpMapPoints[i] = static_cast<MapPoint*>(NULL);
+                mCurrentFrame.mvbOutlier[i] = false;
+                pMP->mbTrackInView = false;
+                pMP->mnLastFrameSeen = mCurrentFrame.mnId;
+            }
+            else if(mCurrentFrame.mvpMapPoints[i]->Observations() > 0)
+                nmatchesMap++;
+        }
+    }
+    
+    return nmatchesMap >= 10;
 }
 
 void Tracking::UpdateLastFrame()
@@ -3236,7 +3285,6 @@ bool Tracking::TrackWithMotionModel()
 
 bool Tracking::TrackLocalMap()
 {
-
     // We have an estimation of the camera pose and some map points tracked in the frame.
     // We retrieve the local map and try to find matches to points in the local map.
     mTrackedFr++;
@@ -3244,21 +3292,37 @@ bool Tracking::TrackLocalMap()
     UpdateLocalMap();
     SearchLocalPoints();
 
+    const bool isPano = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+
     // TOO check outliers before PO
     int aux1 = 0, aux2=0;
     for(int i=0; i<mCurrentFrame.N; i++)
-        if( mCurrentFrame.mvpMapPoints[i])
+    {
+        if(mCurrentFrame.mvpMapPoints[i])
         {
             aux1++;
             if(mCurrentFrame.mvbOutlier[i])
                 aux2++;
         }
+    }
 
-    int inliers;
-    if (!mpAtlas->isImuInitialized())
+    int inliers = 0;
+
+    // -------------------------------------------------------------------------
+    // Pose optimization
+    // -------------------------------------------------------------------------
+    // With bearing-based edges implemented, PoseOptimization now works for
+    // equirectangular cameras.
+    // -------------------------------------------------------------------------
+
+    if(!mpAtlas->isImuInitialized())
+    {
+        // Both pinhole and equirectangular now have proper optimization edges
         Optimizer::PoseOptimization(&mCurrentFrame);
+    }
     else
     {
+        // IMU path: keep original behavior (if you later add pano+IMU, you'll need proper edges here too)
         if(mCurrentFrame.mnId<=mnLastRelocFrameId+mnFramesToResetIMU)
         {
             Verbose::PrintMess("TLM: PoseOptimization ", Verbose::VERBOSITY_DEBUG);
@@ -3266,32 +3330,39 @@ bool Tracking::TrackLocalMap()
         }
         else
         {
-            // if(!mbMapUpdated && mState == OK) //  && (mnMatchesInliers>30))
-            if(!mbMapUpdated) //  && (mnMatchesInliers>30))
+            if(!mbMapUpdated)
             {
                 Verbose::PrintMess("TLM: PoseInertialOptimizationLastFrame ", Verbose::VERBOSITY_DEBUG);
-                inliers = Optimizer::PoseInertialOptimizationLastFrame(&mCurrentFrame); // , !mpLastKeyFrame->GetMap()->GetIniertialBA1());
+                inliers = Optimizer::PoseInertialOptimizationLastFrame(&mCurrentFrame);
             }
             else
             {
                 Verbose::PrintMess("TLM: PoseInertialOptimizationLastKeyFrame ", Verbose::VERBOSITY_DEBUG);
-                inliers = Optimizer::PoseInertialOptimizationLastKeyFrame(&mCurrentFrame); // , !mpLastKeyFrame->GetMap()->GetIniertialBA1());
+                inliers = Optimizer::PoseInertialOptimizationLastKeyFrame(&mCurrentFrame);
             }
         }
     }
 
-    aux1 = 0, aux2 = 0;
+    aux1 = 0; aux2 = 0;
     for(int i=0; i<mCurrentFrame.N; i++)
-        if( mCurrentFrame.mvpMapPoints[i])
+    {
+        if(mCurrentFrame.mvpMapPoints[i])
         {
             aux1++;
             if(mCurrentFrame.mvbOutlier[i])
                 aux2++;
         }
+    }
 
     mnMatchesInliers = 0;
 
+    // -------------------------------------------------------------------------
     // Update MapPoints Statistics
+    // -------------------------------------------------------------------------
+    // For pano + skipped optimization:
+    // - Do NOT rely on mvbOutlier flag generated by wrong reprojection model.
+    // - Keep the existing logic, but treat points as inliers if they exist and are not explicitly outliers.
+    // -------------------------------------------------------------------------
     for(int i=0; i<mCurrentFrame.N; i++)
     {
         if(mCurrentFrame.mvpMapPoints[i])
@@ -3299,50 +3370,67 @@ bool Tracking::TrackLocalMap()
             if(!mCurrentFrame.mvbOutlier[i])
             {
                 mCurrentFrame.mvpMapPoints[i]->IncreaseFound();
+
                 if(!mbOnlyTracking)
                 {
+                    // Original behavior: only count points with Observations>0
+                    // Pano bootstrap is usually low-parallax; still keep this rule but allow a tiny relax
                     if(mCurrentFrame.mvpMapPoints[i]->Observations()>0)
                         mnMatchesInliers++;
+                    else if(isPano)
+                        mnMatchesInliers++; // allow newly created points to support tracking in pano bootstrap
                 }
                 else
+                {
                     mnMatchesInliers++;
+                }
             }
             else if(mSensor==System::STEREO)
+            {
+                // Original behavior
                 mCurrentFrame.mvpMapPoints[i] = static_cast<MapPoint*>(NULL);
+            }
         }
     }
 
     // Decide if the tracking was succesful
     // More restrictive if there was a relocalization recently
-    mpLocalMapper->mnMatchesInliers=mnMatchesInliers;
-    if(mCurrentFrame.mnId<mnLastRelocFrameId+mMaxFrames && mnMatchesInliers<50)
-        return false;
+    mpLocalMapper->mnMatchesInliers = mnMatchesInliers;
 
-    if((mnMatchesInliers>10)&&(mState==RECENTLY_LOST))
+    // --- relocalization window gate ---
+    if(mCurrentFrame.mnId < mnLastRelocFrameId + mMaxFrames)
+    {
+        const int minInliersReloc = isPano ? 20 : 50;
+        if(mnMatchesInliers < minInliersReloc)
+            return false;
+    }
+
+    if((mnMatchesInliers > (isPano ? 5 : 10)) && (mState == RECENTLY_LOST))
         return true;
 
-
-    if (mSensor == System::IMU_MONOCULAR)
+    // --- sensor-specific gates ---
+    if(mSensor == System::IMU_MONOCULAR)
     {
-        if((mnMatchesInliers<15 && mpAtlas->isImuInitialized())||(mnMatchesInliers<50 && !mpAtlas->isImuInitialized()))
+        if((mnMatchesInliers<15 && mpAtlas->isImuInitialized()) ||
+           (mnMatchesInliers<50 && !mpAtlas->isImuInitialized()))
         {
             return false;
         }
         else
             return true;
     }
-    else if (mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
+    else if(mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
     {
-        if(mnMatchesInliers<15)
-        {
+        if(mnMatchesInliers < 15)
             return false;
-        }
         else
             return true;
     }
     else
     {
-        if(mnMatchesInliers<30)
+        // MONOCULAR / STEREO / RGBD (non-IMU)
+        const int minInliers = isPano ? 10 : 30;
+        if(mnMatchesInliers < minInliers)
             return false;
         else
             return true;
@@ -3664,6 +3752,10 @@ void Tracking::SearchLocalPoints()
 
     int nToMatch=0;
 
+    // stella_vslam aligned: fixed 60° viewing angle limit for all camera types
+    const bool isPano = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+    const float viewingCosLimit = 0.5f;  // Stella uses fixed 0.5 (cos 60°) for all cameras
+
     // Project points in frame and check its visibility
     for(vector<MapPoint*>::iterator vit=mvpLocalMapPoints.begin(), vend=mvpLocalMapPoints.end(); vit!=vend; vit++)
     {
@@ -3674,7 +3766,7 @@ void Tracking::SearchLocalPoints()
         if(pMP->isBad())
             continue;
         // Project (this fills MapPoint variables for matching)
-        if(mCurrentFrame.isInFrustum(pMP,0.5))
+        if(mCurrentFrame.isInFrustum(pMP, viewingCosLimit))
         {
             pMP->IncreaseVisible();
             nToMatch++;
@@ -3709,6 +3801,12 @@ void Tracking::SearchLocalPoints()
 
         if(mState==LOST || mState==RECENTLY_LOST) // Lost for less than 1 second
             th=15; // 15
+
+        // Stella-vslam aligned: use larger search margin for equirectangular cameras
+        // stella uses margin=5.0 (normal) / 20.0 (unstable), while ORB-SLAM3 uses ~2.5-4.0
+        // Increase th to match stella's behavior
+        if(isPano && th < 2)
+            th = 2;  // Effectively margin ≈ 5.0 (2.5*2) to 8.0 (4.0*2)
 
         int matches = matcher.SearchByProjection(mCurrentFrame, mvpLocalMapPoints, th, mpLocalMapper->mbFarPoints, mpLocalMapper->mThFarPoints);
     }

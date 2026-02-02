@@ -64,6 +64,31 @@ bool Frame::mbInitialComputations=true;
 float Frame::cx, Frame::cy, Frame::fx, Frame::fy, Frame::invfx, Frame::invfy;
 float Frame::mnMinX, Frame::mnMinY, Frame::mnMaxX, Frame::mnMaxY;
 float Frame::mfGridElementWidthInv, Frame::mfGridElementHeightInv;
+cv::Mat Frame::mMask;
+
+void Frame::InitMask(int width, int height, const std::vector<std::vector<float>>& maskRects) {
+    if (maskRects.empty()) {
+        mMask = cv::Mat();
+        return;
+    }
+    // Create mask: 255 = valid, 0 = masked out
+    mMask = cv::Mat(height, width, CV_8UC1, cv::Scalar(255));
+    for (const auto& rect : maskRects) {
+        if (rect.size() != 4) continue;
+        int x0 = static_cast<int>(rect[0] * width);
+        int x1 = static_cast<int>(rect[1] * width);
+        int y0 = static_cast<int>(rect[2] * height);
+        int y1 = static_cast<int>(rect[3] * height);
+        x0 = std::max(0, std::min(width - 1, x0));
+        x1 = std::max(0, std::min(width, x1));
+        y0 = std::max(0, std::min(height - 1, y0));
+        y1 = std::max(0, std::min(height, y1));
+        if (x1 > x0 && y1 > y0) {
+            mMask(cv::Rect(x0, y0, x1 - x0, y1 - y0)) = 0;
+        }
+    }
+    std::cout << "Preprocessing mask initialized: " << maskRects.size() << " rectangles" << std::endl;
+}
 
 //For stereo fisheye matching
 cv::BFMatcher Frame::BFmatcher = cv::BFMatcher(cv::NORM_HAMMING);
@@ -451,9 +476,9 @@ void Frame::ExtractORB(int flag, const cv::Mat &im, const int x0, const int x1)
 {
     vector<int> vLapping = {x0,x1};
     if(flag==0)
-        monoLeft = (*mpORBextractorLeft)(im,cv::Mat(),mvKeys,mDescriptors,vLapping);
+        monoLeft = (*mpORBextractorLeft)(im, mMask, mvKeys, mDescriptors, vLapping);
     else
-        monoRight = (*mpORBextractorRight)(im,cv::Mat(),mvKeysRight,mDescriptorsRight,vLapping);
+        monoRight = (*mpORBextractorRight)(im, mMask, mvKeysRight, mDescriptorsRight, vLapping);
 }
 
 bool Frame::isSet() const {
@@ -543,31 +568,52 @@ Eigen::Vector3f Frame::GetRelativePoseTlr_translation() {
 
 bool Frame::isInFrustum(MapPoint *pMP, float viewingCosLimit)
 {
-    if(Nleft == -1){
+    if(Nleft == -1)
+    {
         pMP->mbTrackInView = false;
         pMP->mTrackProjX = -1;
         pMP->mTrackProjY = -1;
 
         // 3D in absolute coordinates
-        Eigen::Matrix<float,3,1> P = pMP->GetWorldPos();
+        const Eigen::Vector3f P = pMP->GetWorldPos();
 
         // 3D in camera coordinates
-        const Eigen::Matrix<float,3,1> Pc = mRcw * P + mtcw;
+        const Eigen::Vector3f Pc = mRcw * P + mtcw;
         const float Pc_dist = Pc.norm();
+        const float PcZ = Pc(2);
 
-        // Check positive depth
-        const float &PcZ = Pc(2);
-        const float invz = 1.0f/PcZ;
-        if(PcZ<0.0f)
-            return false;
+        const bool isEquirect = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
 
-        const Eigen::Vector2f uv = mpCamera->project(Pc);
+        // For pinhole/fisheye: require positive depth
+        // For equirectangular: DO NOT enforce positive depth (stella-vslam aligned)
+        if(!isEquirect)
+        {
+            if(PcZ < 0.0f)
+                return false;
+        }
 
-        if(uv(0)<mnMinX || uv(0)>mnMaxX)
-            return false;
-        if(uv(1)<mnMinY || uv(1)>mnMaxY)
-            return false;
+        // Project
+        Eigen::Vector2f uv = mpCamera->project(Pc);
 
+        if(isEquirect)
+        {
+            // u is periodic -> wrap into [mnMinX, mnMaxX)
+            const float imgW = (mnMaxX - mnMinX);
+            uv(0) = mnMinX + WrapU(uv(0) - mnMinX, imgW);
+
+            // v is not periodic
+            if(uv(1) < mnMinY || uv(1) > mnMaxY)
+                return false;
+        }
+        else
+        {
+            if(uv(0) < mnMinX || uv(0) > mnMaxX)
+                return false;
+            if(uv(1) < mnMinY || uv(1) > mnMaxY)
+                return false;
+        }
+
+        // Set projection
         pMP->mTrackProjX = uv(0);
         pMP->mTrackProjY = uv(1);
 
@@ -577,41 +623,44 @@ bool Frame::isInFrustum(MapPoint *pMP, float viewingCosLimit)
         const Eigen::Vector3f PO = P - mOw;
         const float dist = PO.norm();
 
-        if(dist<minDistance || dist>maxDistance)
+        if(dist < minDistance || dist > maxDistance)
             return false;
 
         // Check viewing angle
-        Eigen::Vector3f Pn = pMP->GetNormal();
+        const Eigen::Vector3f Pn = pMP->GetNormal();
+        const float viewCos = PO.dot(Pn) / dist;
 
-        const float viewCos = PO.dot(Pn)/dist;
-
-        if(viewCos<viewingCosLimit)
+        if(viewCos < viewingCosLimit)
             return false;
 
         // Predict scale in the image
-        const int nPredictedLevel = pMP->PredictScale(dist,this);
+        const int nPredictedLevel = pMP->PredictScale(dist, this);
 
         // Data used by the tracking
         pMP->mbTrackInView = true;
-        pMP->mTrackProjX = uv(0);
-        pMP->mTrackProjXR = uv(0) - mbf*invz;
 
-        pMP->mTrackDepth = Pc_dist;
+        // For stereo code-path fields:
+        // In equirect, "invz" based on PcZ is meaningless, use 1/range as a safe proxy.
+        const float invz = isEquirect ? (1.0f / std::max(Pc_dist, 1e-6f)) : (1.0f / PcZ);
 
-        pMP->mTrackProjY = uv(1);
-        pMP->mnTrackScaleLevel= nPredictedLevel;
+        pMP->mTrackProjXR = uv(0) - mbf * invz;   // mono: mbf=0 normally, harmless
+        pMP->mTrackDepth  = Pc_dist;
+
+        pMP->mnTrackScaleLevel = nPredictedLevel;
         pMP->mTrackViewCos = viewCos;
 
         return true;
     }
-    else{
+    else
+    {
+        // Stereo/RGBD path (your isInFrustumChecks already handles equirect in left camera)
         pMP->mbTrackInView = false;
         pMP->mbTrackInViewR = false;
-        pMP -> mnTrackScaleLevel = -1;
-        pMP -> mnTrackScaleLevelR = -1;
+        pMP->mnTrackScaleLevel = -1;
+        pMP->mnTrackScaleLevelR = -1;
 
-        pMP->mbTrackInView = isInFrustumChecks(pMP,viewingCosLimit);
-        pMP->mbTrackInViewR = isInFrustumChecks(pMP,viewingCosLimit,true);
+        pMP->mbTrackInView  = isInFrustumChecks(pMP, viewingCosLimit);
+        pMP->mbTrackInViewR = isInFrustumChecks(pMP, viewingCosLimit, true);
 
         return pMP->mbTrackInView || pMP->mbTrackInViewR;
     }

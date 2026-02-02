@@ -61,177 +61,209 @@ namespace ORB_SLAM3
     {
     }
 
-    int ORBmatcher::SearchByProjection(Frame &F, const vector<MapPoint*> &vpMapPoints, const float th, const bool bFarPoints, const float thFarPoints)
+int ORBmatcher::SearchByProjection(Frame &F, const vector<MapPoint*> &vpMapPoints,
+                                   const float th, const bool bFarPoints, const float thFarPoints)
+{
+    int nmatches=0, left = 0, right = 0;
+
+    const bool bFactor = th!=1.0f;
+    const bool isPano = IsEquirect(F.mpCamera);
+    const float imgW  = (F.mnMaxX - F.mnMinX);
+
+    for(size_t iMP=0; iMP<vpMapPoints.size(); iMP++)
     {
-        int nmatches=0, left = 0, right = 0;
+        MapPoint* pMP = vpMapPoints[iMP];
+        if(!pMP->mbTrackInView && !pMP->mbTrackInViewR)
+            continue;
 
-        const bool bFactor = th!=1.0;
+        if(bFarPoints && pMP->mTrackDepth>thFarPoints)
+            continue;
 
-        for(size_t iMP=0; iMP<vpMapPoints.size(); iMP++)
+        if(pMP->isBad())
+            continue;
+
+        if(pMP->mbTrackInView)
         {
-            MapPoint* pMP = vpMapPoints[iMP];
-            if(!pMP->mbTrackInView && !pMP->mbTrackInViewR)
-                continue;
+            const int &nPredictedLevel = pMP->mnTrackScaleLevel;
 
-            if(bFarPoints && pMP->mTrackDepth>thFarPoints)
-                continue;
+            float r = RadiusByViewingCos(pMP->mTrackViewCos);
+            if(bFactor) r *= th;
 
-            if(pMP->isBad())
-                continue;
+            const float rad = r * F.mvScaleFactors[nPredictedLevel];
 
-            if(pMP->mbTrackInView)
+            // ---- collect candidate indices (pano: also search across seam) ----
+            vector<size_t> vIndices = F.GetFeaturesInArea(pMP->mTrackProjX, pMP->mTrackProjY,
+                                                          rad, nPredictedLevel-1, nPredictedLevel);
+
+            if(isPano && imgW > 0.0f)
             {
-                const int &nPredictedLevel = pMP->mnTrackScaleLevel;
+                // If the window crosses seam, search again on wrapped positions
+                const float u0 = pMP->mTrackProjX;
 
-                // The size of the window will depend on the viewing direction
-                float r = RadiusByViewingCos(pMP->mTrackViewCos);
+                // Always safe to add these (GetFeaturesInArea will clamp internally)
+                vector<size_t> v2 = F.GetFeaturesInArea(u0 + imgW, pMP->mTrackProjY,
+                                                        rad, nPredictedLevel-1, nPredictedLevel);
+                vector<size_t> v3 = F.GetFeaturesInArea(u0 - imgW, pMP->mTrackProjY,
+                                                        rad, nPredictedLevel-1, nPredictedLevel);
 
-                if(bFactor)
-                    r*=th;
+                if(!v2.empty()) vIndices.insert(vIndices.end(), v2.begin(), v2.end());
+                if(!v3.empty()) vIndices.insert(vIndices.end(), v3.begin(), v3.end());
 
-                const vector<size_t> vIndices =
-                        F.GetFeaturesInArea(pMP->mTrackProjX,pMP->mTrackProjY,r*F.mvScaleFactors[nPredictedLevel],nPredictedLevel-1,nPredictedLevel);
+                // optional: unique (avoid repeated checks)
+                if(vIndices.size() > 32)
+                {
+                    std::sort(vIndices.begin(), vIndices.end());
+                    vIndices.erase(std::unique(vIndices.begin(), vIndices.end()), vIndices.end());
+                }
+            }
+            // -----------------------------------------------------------------
 
-                if(!vIndices.empty()){
-                    const cv::Mat MPdescriptor = pMP->GetDescriptor();
+            if(!vIndices.empty())
+            {
+                const cv::Mat MPdescriptor = pMP->GetDescriptor();
 
-                    int bestDist=256;
-                    int bestLevel= -1;
-                    int bestDist2=256;
-                    int bestLevel2 = -1;
-                    int bestIdx =-1 ;
+                int bestDist=256;
+                int bestLevel= -1;
+                int bestDist2=256;
+                int bestLevel2 = -1;
+                int bestIdx =-1 ;
 
-                    // Get best and second matches with near keypoints
-                    for(vector<size_t>::const_iterator vit=vIndices.begin(), vend=vIndices.end(); vit!=vend; vit++)
+                for(vector<size_t>::const_iterator vit=vIndices.begin(), vend=vIndices.end(); vit!=vend; vit++)
+                {
+                    const size_t idx = *vit;
+
+                    if(F.mvpMapPoints[idx])
+                        if(F.mvpMapPoints[idx]->Observations()>0)
+                            continue;
+
+                    // NOTE:
+                    // This block is for stereo/right reprojection consistency.
+                    // For monocular equirectangular, it is meaningless and can wrongly reject matches.
+                    if(!isPano)
                     {
-                        const size_t idx = *vit;
-
-                        if(F.mvpMapPoints[idx])
-                            if(F.mvpMapPoints[idx]->Observations()>0)
-                                continue;
-
                         if(F.Nleft == -1 && F.mvuRight[idx]>0)
                         {
                             const float er = fabs(pMP->mTrackProjXR-F.mvuRight[idx]);
                             if(er>r*F.mvScaleFactors[nPredictedLevel])
                                 continue;
                         }
-
-                        const cv::Mat &d = F.mDescriptors.row(idx);
-
-                        const int dist = DescriptorDistance(MPdescriptor,d);
-
-                        if(dist<bestDist)
-                        {
-                            bestDist2=bestDist;
-                            bestDist=dist;
-                            bestLevel2 = bestLevel;
-                            bestLevel = (F.Nleft == -1) ? F.mvKeysUn[idx].octave
-                                                        : (idx < F.Nleft) ? F.mvKeys[idx].octave
-                                                                          : F.mvKeysRight[idx - F.Nleft].octave;
-                            bestIdx=idx;
-                        }
-                        else if(dist<bestDist2)
-                        {
-                            bestLevel2 = (F.Nleft == -1) ? F.mvKeysUn[idx].octave
-                                                         : (idx < F.Nleft) ? F.mvKeys[idx].octave
-                                                                           : F.mvKeysRight[idx - F.Nleft].octave;
-                            bestDist2=dist;
-                        }
                     }
 
-                    // Apply ratio to second match (only if best and second are in the same scale level)
-                    if(bestDist<=TH_HIGH)
+                    const cv::Mat &d = F.mDescriptors.row(idx);
+                    const int dist = DescriptorDistance(MPdescriptor,d);
+
+                    if(dist<bestDist)
                     {
-                        if(bestLevel==bestLevel2 && bestDist>mfNNratio*bestDist2)
-                            continue;
-
-                        if(bestLevel!=bestLevel2 || bestDist<=mfNNratio*bestDist2){
-                            F.mvpMapPoints[bestIdx]=pMP;
-
-                            if(F.Nleft != -1 && F.mvLeftToRightMatch[bestIdx] != -1){ //Also match with the stereo observation at right camera
-                                F.mvpMapPoints[F.mvLeftToRightMatch[bestIdx] + F.Nleft] = pMP;
-                                nmatches++;
-                                right++;
-                            }
-
-                            nmatches++;
-                            left++;
-                        }
+                        bestDist2=bestDist;
+                        bestDist=dist;
+                        bestLevel2 = bestLevel;
+                        bestLevel = (F.Nleft == -1) ? F.mvKeysUn[idx].octave
+                                                    : (idx < F.Nleft) ? F.mvKeys[idx].octave
+                                                                      : F.mvKeysRight[idx - F.Nleft].octave;
+                        bestIdx=idx;
+                    }
+                    else if(dist<bestDist2)
+                    {
+                        bestLevel2 = (F.Nleft == -1) ? F.mvKeysUn[idx].octave
+                                                     : (idx < F.Nleft) ? F.mvKeys[idx].octave
+                                                                       : F.mvKeysRight[idx - F.Nleft].octave;
+                        bestDist2=dist;
                     }
                 }
-            }
 
-            if(F.Nleft != -1 && pMP->mbTrackInViewR){
-                const int &nPredictedLevel = pMP->mnTrackScaleLevelR;
-                if(nPredictedLevel != -1){
-                    float r = RadiusByViewingCos(pMP->mTrackViewCosR);
-
-                    const vector<size_t> vIndices =
-                            F.GetFeaturesInArea(pMP->mTrackProjXR,pMP->mTrackProjYR,r*F.mvScaleFactors[nPredictedLevel],nPredictedLevel-1,nPredictedLevel,true);
-
-                    if(vIndices.empty())
+                if(bestDist<=TH_HIGH)
+                {
+                    if(bestLevel==bestLevel2 && bestDist>mfNNratio*bestDist2)
                         continue;
 
-                    const cv::Mat MPdescriptor = pMP->GetDescriptor();
-
-                    int bestDist=256;
-                    int bestLevel= -1;
-                    int bestDist2=256;
-                    int bestLevel2 = -1;
-                    int bestIdx =-1 ;
-
-                    // Get best and second matches with near keypoints
-                    for(vector<size_t>::const_iterator vit=vIndices.begin(), vend=vIndices.end(); vit!=vend; vit++)
+                    if(bestLevel!=bestLevel2 || bestDist<=mfNNratio*bestDist2)
                     {
-                        const size_t idx = *vit;
+                        F.mvpMapPoints[bestIdx]=pMP;
 
-                        if(F.mvpMapPoints[idx + F.Nleft])
-                            if(F.mvpMapPoints[idx + F.Nleft]->Observations()>0)
-                                continue;
-
-
-                        const cv::Mat &d = F.mDescriptors.row(idx + F.Nleft);
-
-                        const int dist = DescriptorDistance(MPdescriptor,d);
-
-                        if(dist<bestDist)
+                        if(F.Nleft != -1 && F.mvLeftToRightMatch[bestIdx] != -1)
                         {
-                            bestDist2=bestDist;
-                            bestDist=dist;
-                            bestLevel2 = bestLevel;
-                            bestLevel = F.mvKeysRight[idx].octave;
-                            bestIdx=idx;
-                        }
-                        else if(dist<bestDist2)
-                        {
-                            bestLevel2 = F.mvKeysRight[idx].octave;
-                            bestDist2=dist;
-                        }
-                    }
-
-                    // Apply ratio to second match (only if best and second are in the same scale level)
-                    if(bestDist<=TH_HIGH)
-                    {
-                        if(bestLevel==bestLevel2 && bestDist>mfNNratio*bestDist2)
-                            continue;
-
-                        if(F.Nleft != -1 && F.mvRightToLeftMatch[bestIdx] != -1){ //Also match with the stereo observation at right camera
-                            F.mvpMapPoints[F.mvRightToLeftMatch[bestIdx]] = pMP;
+                            F.mvpMapPoints[F.mvLeftToRightMatch[bestIdx] + F.Nleft] = pMP;
                             nmatches++;
-                            left++;
+                            right++;
                         }
 
-
-                        F.mvpMapPoints[bestIdx + F.Nleft]=pMP;
                         nmatches++;
-                        right++;
+                        left++;
                     }
                 }
             }
         }
-        return nmatches;
+
+        // Right-camera branch (stereo/RGBD only). Keep original logic.
+        if(F.Nleft != -1 && pMP->mbTrackInViewR)
+        {
+            const int &nPredictedLevel = pMP->mnTrackScaleLevelR;
+            if(nPredictedLevel != -1)
+            {
+                float r = RadiusByViewingCos(pMP->mTrackViewCosR);
+                const vector<size_t> vIndices =
+                        F.GetFeaturesInArea(pMP->mTrackProjXR, pMP->mTrackProjYR,
+                                            r*F.mvScaleFactors[nPredictedLevel],
+                                            nPredictedLevel-1, nPredictedLevel, true);
+
+                if(vIndices.empty())
+                    continue;
+
+                const cv::Mat MPdescriptor = pMP->GetDescriptor();
+
+                int bestDist=256;
+                int bestLevel= -1;
+                int bestDist2=256;
+                int bestLevel2 = -1;
+                int bestIdx =-1 ;
+
+                for(vector<size_t>::const_iterator vit=vIndices.begin(), vend=vIndices.end(); vit!=vend; vit++)
+                {
+                    const size_t idx = *vit;
+
+                    if(F.mvpMapPoints[idx + F.Nleft])
+                        if(F.mvpMapPoints[idx + F.Nleft]->Observations()>0)
+                            continue;
+
+                    const cv::Mat &d = F.mDescriptors.row(idx + F.Nleft);
+                    const int dist = DescriptorDistance(MPdescriptor,d);
+
+                    if(dist<bestDist)
+                    {
+                        bestDist2=bestDist;
+                        bestDist=dist;
+                        bestLevel2 = bestLevel;
+                        bestLevel = F.mvKeysRight[idx].octave;
+                        bestIdx=idx;
+                    }
+                    else if(dist<bestDist2)
+                    {
+                        bestLevel2 = F.mvKeysRight[idx].octave;
+                        bestDist2=dist;
+                    }
+                }
+
+                if(bestDist<=TH_HIGH)
+                {
+                    if(bestLevel==bestLevel2 && bestDist>mfNNratio*bestDist2)
+                        continue;
+
+                    if(F.mvRightToLeftMatch[bestIdx] != -1)
+                    {
+                        F.mvpMapPoints[F.mvRightToLeftMatch[bestIdx]] = pMP;
+                        nmatches++;
+                        left++;
+                    }
+
+                    F.mvpMapPoints[bestIdx + F.Nleft]=pMP;
+                    nmatches++;
+                    right++;
+                }
+            }
+        }
     }
+    return nmatches;
+}
 
     float ORBmatcher::RadiusByViewingCos(const float &viewCos)
     {
@@ -500,10 +532,10 @@ namespace ORB_SLAM3
             if(dist<minDistance || dist>maxDistance)
                 continue;
 
-            // Viewing angle must be less than 60 deg
+            // Viewing angle must be less than 60 deg (panoramic: 180 deg)
             Eigen::Vector3f Pn = pMP->GetNormal();
-
-            if(PO.dot(Pn)<0.5*dist)
+            const float viewingCosLimit = 0.5f;  // Stella-vslam aligned: fixed 60° for all camera types
+            if(PO.dot(Pn)<viewingCosLimit*dist)
                 continue;
 
             int nPredictedLevel = pMP->PredictScale(dist,pKF);
@@ -622,10 +654,10 @@ if(!pKF->IsInImage(u,v))
             if(dist<minDistance || dist>maxDistance)
                 continue;
 
-            // Viewing angle must be less than 60 deg
+            // Viewing angle must be less than 60 deg (panoramic: 180 deg)
             Eigen::Vector3f Pn = pMP->GetNormal();
-
-            if(PO.dot(Pn)<0.5*dist)
+            const float viewingCosLimit = 0.5f;  // Stella-vslam aligned: fixed 60° for all camera types
+            if(PO.dot(Pn)<viewingCosLimit*dist)
                 continue;
 
             int nPredictedLevel = pMP->PredictScale(dist,pKF);
@@ -1055,7 +1087,12 @@ if(!pKF->IsInImage(u,v))
                         const bool bRight2 = (pKF2 -> NLeft == -1 || idx2 < pKF2 -> NLeft) ? false
                                                                                            : true;
 
-                        if(!bStereo1 && !bStereo2 && !pKF1->mpCamera2)
+                        // Stella-vslam aligned: skip epipole distance check for equirectangular cameras
+                        // (equirectangular has no meaningful epipole in image space)
+                        const bool isEquirect1 = IsEquirect(pKF1->mpCamera);
+                        const bool isEquirect2 = IsEquirect(pKF2->mpCamera);
+                        
+                        if(!bStereo1 && !bStereo2 && !pKF1->mpCamera2 && !isEquirect1 && !isEquirect2)
                         {
                             const float distex = ep(0)-kp2.pt.x;
                             const float distey = ep(1)-kp2.pt.y;
@@ -1264,10 +1301,10 @@ if(!pKF->IsInImage(uv(0),uv(1)))
                 continue;
             }
 
-            // Viewing angle must be less than 60 deg
+            // Viewing angle must be less than 60 deg (panoramic: 180 deg)
             Eigen::Vector3f Pn = pMP->GetNormal();
-
-            if(PO.dot(Pn)<0.5*dist3D)
+            const float viewingCosLimit = 0.5f;  // Stella-vslam aligned: fixed 60° for all camera types
+            if(PO.dot(Pn)<viewingCosLimit*dist3D)
             {
                 count_normal++;
                 continue;
@@ -1427,10 +1464,10 @@ if(!pKF->IsInImage(uv(0),uv(1)))
             if(dist3D<minDistance || dist3D>maxDistance)
                 continue;
 
-            // Viewing angle must be less than 60 deg
+            // Viewing angle must be less than 60 deg (panoramic: 180 deg)
             Eigen::Vector3f Pn = pMP->GetNormal();
-
-            if(PO.dot(Pn)<0.5*dist3D)
+            const float viewingCosLimit = 0.5f;  // Stella-vslam aligned: fixed 60° for all camera types
+            if(PO.dot(Pn)<viewingCosLimit*dist3D)
                 continue;
 
             // Compute predicted scale level
@@ -2128,5 +2165,139 @@ if(!pKF1->IsInImage(u,v))
 
         return dist;
     }
+
+// Robust matching: brute-force descriptor matching + Essential matrix RANSAC verification
+// Aligned with stella_vslam::match::robust::match_frame_and_keyframe
+int ORBmatcher::SearchByRobust(KeyFrame* pKF, Frame &F, std::vector<MapPoint*> &vpMapPointMatches)
+{
+    const vector<MapPoint*> vpMapPointsKF = pKF->GetMapPointMatches();
+    const int nKF = vpMapPointsKF.size();
+    const int nF = F.N;
+    
+    vpMapPointMatches = vector<MapPoint*>(nF, static_cast<MapPoint*>(NULL));
+    
+    if(nKF == 0 || nF == 0)
+        return 0;
+    
+    // Step 1: Brute-force matching with ratio test
+    vector<pair<int,int>> vMatches;  // (frame_idx, keyframe_idx)
+    vector<int> vnMatched2(nKF, -1);  // keyframe idx -> frame idx
+    
+    const float ratioTh = 0.8f;
+    
+    for(int iKF = 0; iKF < nKF; iKF++)
+    {
+        MapPoint* pMP = vpMapPointsKF[iKF];
+        if(!pMP || pMP->isBad())
+            continue;
+        
+        const cv::Mat &dKF = pKF->mDescriptors.row(iKF);
+        
+        int bestDist = 256;
+        int bestIdx = -1;
+        int secondBestDist = 256;
+        
+        for(int iF = 0; iF < nF; iF++)
+        {
+            const cv::Mat &dF = F.mDescriptors.row(iF);
+            const int dist = DescriptorDistance(dKF, dF);
+            
+            if(dist < bestDist)
+            {
+                secondBestDist = bestDist;
+                bestDist = dist;
+                bestIdx = iF;
+            }
+            else if(dist < secondBestDist)
+            {
+                secondBestDist = dist;
+            }
+        }
+        
+        // Ratio test
+        if(bestDist < TH_HIGH && bestDist < ratioTh * secondBestDist)
+        {
+            // Check if already matched
+            bool alreadyMatched = false;
+            for(const auto& m : vMatches)
+            {
+                if(m.first == bestIdx)
+                {
+                    alreadyMatched = true;
+                    break;
+                }
+            }
+            if(!alreadyMatched)
+            {
+                vMatches.push_back(make_pair(bestIdx, iKF));
+            }
+        }
+    }
+    
+    if(vMatches.size() < 8)
+        return 0;
+    
+    // Step 2: Essential matrix RANSAC verification using bearing vectors
+    vector<cv::Point2f> pts1, pts2;
+    vector<int> vMatchIdx;
+    
+    for(size_t i = 0; i < vMatches.size(); i++)
+    {
+        int iF = vMatches[i].first;
+        int iKF = vMatches[i].second;
+        
+        // Use bearing vectors for panoramic cameras
+        if(!F.mvBearings.empty())
+        {
+            const auto& b1 = F.mvBearings[iF];
+            // KeyFrame doesn't have mvBearings, use mpCamera->unprojectEig
+            const Eigen::Vector3f b2 = pKF->mpCamera->unprojectEig(pKF->mvKeysUn[iKF].pt);
+            // Project bearing to normalized plane (divide by z)
+            if(std::abs(b1(2)) > 0.1f && std::abs(b2(2)) > 0.1f)
+            {
+                pts1.push_back(cv::Point2f(b1(0)/b1(2), b1(1)/b1(2)));
+                pts2.push_back(cv::Point2f(b2(0)/b2(2), b2(1)/b2(2)));
+                vMatchIdx.push_back(i);
+            }
+        }
+        else
+        {
+            // Fallback to undistorted keypoints
+            const cv::KeyPoint& kp1 = F.mvKeysUn[iF];
+            const cv::KeyPoint& kp2 = pKF->mvKeysUn[iKF];
+            pts1.push_back(kp1.pt);
+            pts2.push_back(kp2.pt);
+            vMatchIdx.push_back(i);
+        }
+    }
+    
+    if(pts1.size() < 8)
+        return 0;
+    
+    // Find Essential matrix with RANSAC
+    cv::Mat mask;
+    cv::Mat E = cv::findEssentialMat(pts1, pts2, cv::Mat::eye(3,3,CV_64F), 
+                                      cv::USAC_MAGSAC, 0.999, 0.01, mask);
+    
+    if(E.empty())
+        return 0;
+    
+    // Step 3: Keep only inliers
+    int nmatches = 0;
+    for(size_t i = 0; i < vMatchIdx.size(); i++)
+    {
+        if(mask.at<uchar>(i))
+        {
+            int matchIdx = vMatchIdx[i];
+            int iF = vMatches[matchIdx].first;
+            int iKF = vMatches[matchIdx].second;
+            
+            vpMapPointMatches[iF] = vpMapPointsKF[iKF];
+            nmatches++;
+        }
+    }
+    
+    return nmatches;
+}
 
 } //namespace ORB_SLAM

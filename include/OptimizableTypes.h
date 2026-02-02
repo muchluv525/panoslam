@@ -28,6 +28,23 @@
 
 
 namespace ORB_SLAM3 {
+inline bool IsEquirect(const GeometricCamera* cam)
+{
+    return cam && (cam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+}
+
+inline double WrapDuIfEquirect(double du, GeometricCamera* cam)
+{
+    if(!IsEquirect(cam)) return du;
+
+    const double W = cam->getParameter(0); // equirect: param[0]=width
+    if(W <= 0.0) return du;
+
+    if(du >  0.5 * W) du -= W;
+    if(du < -0.5 * W) du += W;
+    return du;
+}
+
 class  EdgeSE3ProjectXYZOnlyPose: public  g2o::BaseUnaryEdge<2, Eigen::Vector2d, g2o::VertexSE3Expmap>{
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -41,12 +58,14 @@ public:
     void computeError()  {
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
         Eigen::Vector2d obs(_measurement);
-        _error = obs-pCamera->project(v1->estimate().map(Xw));
+        _error = obs - pCamera->project(v1->estimate().map(Xw));
+        _error[0] = WrapDuIfEquirect(_error[0], pCamera);
     }
 
     bool isDepthPositive() {
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
-        return (v1->estimate().map(Xw))(2)>0.0;
+        if(IsEquirect(pCamera)) return true;
+        return (v1->estimate().map(Xw))(2) > 0.0;
     }
 
 
@@ -69,11 +88,13 @@ public:
     void computeError()  {
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
         Eigen::Vector2d obs(_measurement);
-        _error = obs-pCamera->project((mTrl * v1->estimate()).map(Xw));
+        _error = obs - pCamera->project((mTrl * v1->estimate()).map(Xw));
+        _error[0] = WrapDuIfEquirect(_error[0], pCamera);
     }
 
     bool isDepthPositive() {
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
+        if(IsEquirect(pCamera)) return true;
         return ((mTrl * v1->estimate()).map(Xw))(2)>0.0;
     }
 
@@ -100,12 +121,14 @@ public:
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
         const g2o::VertexSBAPointXYZ* v2 = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
         Eigen::Vector2d obs(_measurement);
-        _error = obs-pCamera->project(v1->estimate().map(v2->estimate()));
+        _error = obs - pCamera->project(v1->estimate().map(v2->estimate()));
+        _error[0] = WrapDuIfEquirect(_error[0], pCamera);
     }
 
     bool isDepthPositive() {
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
         const g2o::VertexSBAPointXYZ* v2 = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        if(IsEquirect(pCamera)) return true;
         return ((v1->estimate().map(v2->estimate()))(2)>0.0);
     }
 
@@ -128,12 +151,14 @@ public:
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
         const g2o::VertexSBAPointXYZ* v2 = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
         Eigen::Vector2d obs(_measurement);
-        _error = obs-pCamera->project((mTrl * v1->estimate()).map(v2->estimate()));
+        _error = obs - pCamera->project((mTrl * v1->estimate()).map(v2->estimate()));
+        _error[0] = WrapDuIfEquirect(_error[0], pCamera);
     }
 
     bool isDepthPositive() {
         const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
         const g2o::VertexSBAPointXYZ* v2 = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        if(IsEquirect(pCamera)) return true;
         return ((mTrl * v1->estimate()).map(v2->estimate()))(2)>0.0;
     }
 
@@ -186,7 +211,8 @@ public:
         const g2o::VertexSBAPointXYZ* v2 = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
 
         Eigen::Vector2d obs(_measurement);
-        _error = obs-v1->pCamera1->project(v1->estimate().map(v2->estimate()));
+        _error = obs - v1->pCamera1->project(v1->estimate().map(v2->estimate()));
+        _error[0] = WrapDuIfEquirect(_error[0], v1->pCamera1);
     }
 
     // virtual void linearizeOplus();
@@ -207,11 +233,344 @@ public:
         const g2o::VertexSBAPointXYZ* v2 = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
 
         Eigen::Vector2d obs(_measurement);
-        _error = obs-v1->pCamera2->project((v1->estimate().inverse().map(v2->estimate())));
+        _error = obs - v1->pCamera2->project((v1->estimate().inverse().map(v2->estimate())));
+        _error[0] = WrapDuIfEquirect(_error[0], v1->pCamera2);
     }
 
     // virtual void linearizeOplus();
 
+};
+
+// ==================== Equirectangular pixel-space edges (Stella-vslam aligned) ====================
+// These edges use pixel coordinates for equirectangular cameras.
+// Error is computed in pixel space: obs_pixel - project(Xc)
+// Projection: theta = atan2(x,z), phi = -asin(y/L) -> (u,v)
+
+// Helper function: equirectangular projection (3D camera coords -> 2D pixel)
+inline Eigen::Vector2d projectEquirect(const Eigen::Vector3d& Xc, double cols, double rows) {
+    const double L = Xc.norm();
+    if (L < 1e-8) return Eigen::Vector2d(cols/2, rows/2);
+    
+    const double theta = std::atan2(Xc(0), Xc(2));           // [-pi, pi]
+    const double phi = -std::asin(Xc(1) / L);                // [-pi/2, pi/2]
+    
+    const double u = cols * (0.5 + theta / (2.0 * M_PI));
+    const double v = rows * (0.5 - phi / M_PI);
+    
+    return Eigen::Vector2d(u, v);
+}
+
+class EdgeSE3ProjectEquirectOnlyPose : public g2o::BaseUnaryEdge<2, Eigen::Vector2d, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectEquirectOnlyPose() {}
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
+
+        // Transform point to camera frame
+        Eigen::Vector3d Xc = v1->estimate().map(Xw);
+        
+        // Project to pixel coordinates
+        Eigen::Vector2d pred_pixel = projectEquirect(Xc, cols, rows);
+        
+        // Pixel-space error (stella-vslam aligned)
+        _error = _measurement - pred_pixel;
+        
+        // Handle wrap-around at image boundary
+        if (_error[0] > cols / 2) _error[0] -= cols;
+        if (_error[0] < -cols / 2) _error[0] += cols;
+    }
+
+    bool isDepthPositive() {
+        return true;  // Equirectangular cameras don't enforce positive depth
+    }
+
+    virtual void linearizeOplus();
+
+    Eigen::Vector3d Xw;           // 3D point in world coordinates
+    GeometricCamera* pCamera;     // Camera pointer
+    double cols, rows;            // Image dimensions
+};
+
+class EdgeSE3ProjectEquirectOnlyPoseToBody : public g2o::BaseUnaryEdge<2, Eigen::Vector2d, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectEquirectOnlyPoseToBody() {}
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
+
+        // Transform to body frame, then apply extrinsic
+        Eigen::Vector3d Xc = (mTrl * v1->estimate()).map(Xw);
+        
+        // Project to pixel coordinates
+        Eigen::Vector2d pred_pixel = projectEquirect(Xc, cols, rows);
+        
+        // Pixel-space error
+        _error = _measurement - pred_pixel;
+        
+        // Handle wrap-around
+        if (_error[0] > cols / 2) _error[0] -= cols;
+        if (_error[0] < -cols / 2) _error[0] += cols;
+    }
+
+    bool isDepthPositive() { return true; }
+
+    virtual void linearizeOplus();
+
+    Eigen::Vector3d Xw;
+    GeometricCamera* pCamera;
+    g2o::SE3Quat mTrl;
+    double cols, rows;
+};
+
+class EdgeSE3ProjectEquirect : public g2o::BaseBinaryEdge<2, Eigen::Vector2d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectEquirect();
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* vPose = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
+        const g2o::VertexSBAPointXYZ* vPoint = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+
+        Eigen::Vector3d Xc = vPose->estimate().map(vPoint->estimate());
+        
+        // Project to pixel coordinates
+        Eigen::Vector2d pred_pixel = projectEquirect(Xc, cols, rows);
+        
+        // Pixel-space error
+        _error = _measurement - pred_pixel;
+        
+        // Handle wrap-around
+        if (_error[0] > cols / 2) _error[0] -= cols;
+        if (_error[0] < -cols / 2) _error[0] += cols;
+    }
+
+    bool isDepthPositive() { return true; }
+
+    virtual void linearizeOplus();
+
+    GeometricCamera* pCamera;
+    double cols, rows;
+};
+
+class EdgeSE3ProjectEquirectToBody : public g2o::BaseBinaryEdge<2, Eigen::Vector2d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectEquirectToBody();
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* vPose = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
+        const g2o::VertexSBAPointXYZ* vPoint = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+
+        Eigen::Vector3d Xc = (mTrl * vPose->estimate()).map(vPoint->estimate());
+        
+        // Project to pixel coordinates
+        Eigen::Vector2d pred_pixel = projectEquirect(Xc, cols, rows);
+        
+        // Pixel-space error
+        _error = _measurement - pred_pixel;
+        
+        // Handle wrap-around
+        if (_error[0] > cols / 2) _error[0] -= cols;
+        if (_error[0] < -cols / 2) _error[0] += cols;
+    }
+
+    bool isDepthPositive() { return true; }
+
+    virtual void linearizeOplus();
+
+    GeometricCamera* pCamera;
+    g2o::SE3Quat mTrl;
+    double cols, rows;
+};
+
+// Keep old bearing-based edges for backward compatibility (deprecated)
+class EdgeSE3ProjectBearingOnlyPose : public g2o::BaseUnaryEdge<2, Eigen::Vector3d, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectBearingOnlyPose() {}
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
+
+        // Transform point to camera frame
+        Eigen::Vector3d Xc = v1->estimate().map(Xw);
+        double norm = Xc.norm();
+        if (norm < 1e-8) {
+            _error.setZero();
+            return;
+        }
+
+        // Predicted bearing (unit vector)
+        Eigen::Vector3d pred_bearing = Xc / norm;
+
+        // Observed bearing (measurement, already normalized)
+        const Eigen::Vector3d& obs_bearing = _measurement;
+
+        // Tangent plane error: project error onto plane perpendicular to obs_bearing
+        Eigen::Vector3d raw_error = pred_bearing - obs_bearing;
+        double radial_component = raw_error.dot(obs_bearing);
+        Eigen::Vector3d tangent_error = raw_error - radial_component * obs_bearing;
+
+        _error[0] = tangent_error[0];
+        _error[1] = tangent_error[1];
+    }
+
+    bool isDepthPositive() {
+        return true;  // Equirectangular cameras don't enforce positive depth
+    }
+
+    virtual void linearizeOplus();
+
+    Eigen::Vector3d Xw;           // 3D point in world coordinates
+    GeometricCamera* pCamera;     // Camera pointer (for type checking)
+};
+
+class EdgeSE3ProjectBearingOnlyPoseToBody : public g2o::BaseUnaryEdge<2, Eigen::Vector3d, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectBearingOnlyPoseToBody() {}
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* v1 = static_cast<const g2o::VertexSE3Expmap*>(_vertices[0]);
+
+        // Transform to body frame, then apply extrinsic
+        Eigen::Vector3d Xc = (mTrl * v1->estimate()).map(Xw);
+        double norm = Xc.norm();
+        if (norm < 1e-8) {
+            _error.setZero();
+            return;
+        }
+
+        Eigen::Vector3d pred_bearing = Xc / norm;
+        const Eigen::Vector3d& obs_bearing = _measurement;
+
+        Eigen::Vector3d raw_error = pred_bearing - obs_bearing;
+        double radial_component = raw_error.dot(obs_bearing);
+        Eigen::Vector3d tangent_error = raw_error - radial_component * obs_bearing;
+
+        _error[0] = tangent_error[0];
+        _error[1] = tangent_error[1];
+    }
+
+    bool isDepthPositive() { return true; }
+
+    virtual void linearizeOplus();
+
+    Eigen::Vector3d Xw;
+    GeometricCamera* pCamera;
+    g2o::SE3Quat mTrl;  // Transform from left to right camera
+};
+
+class EdgeSE3ProjectBearing : public g2o::BaseBinaryEdge<2, Eigen::Vector3d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectBearing();
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* vPose = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
+        const g2o::VertexSBAPointXYZ* vPoint = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+
+        Eigen::Vector3d Xc = vPose->estimate().map(vPoint->estimate());
+        double norm = Xc.norm();
+        if (norm < 1e-8) {
+            _error.setZero();
+            return;
+        }
+
+        Eigen::Vector3d pred_bearing = Xc / norm;
+        const Eigen::Vector3d& obs_bearing = _measurement;
+
+        Eigen::Vector3d raw_error = pred_bearing - obs_bearing;
+        double radial_component = raw_error.dot(obs_bearing);
+        Eigen::Vector3d tangent_error = raw_error - radial_component * obs_bearing;
+
+        _error[0] = tangent_error[0];
+        _error[1] = tangent_error[1];
+    }
+
+    bool isDepthPositive() { return true; }
+
+    virtual void linearizeOplus();
+
+    GeometricCamera* pCamera;
+};
+
+class EdgeSE3ProjectBearingToBody : public g2o::BaseBinaryEdge<2, Eigen::Vector3d, g2o::VertexSBAPointXYZ, g2o::VertexSE3Expmap>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgeSE3ProjectBearingToBody();
+
+    bool read(std::istream& is);
+    bool write(std::ostream& os) const;
+
+    void computeError() {
+        const g2o::VertexSE3Expmap* vPose = static_cast<const g2o::VertexSE3Expmap*>(_vertices[1]);
+        const g2o::VertexSBAPointXYZ* vPoint = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+
+        Eigen::Vector3d Xc = (mTrl * vPose->estimate()).map(vPoint->estimate());
+        double norm = Xc.norm();
+        if (norm < 1e-8) {
+            _error.setZero();
+            return;
+        }
+
+        Eigen::Vector3d pred_bearing = Xc / norm;
+        const Eigen::Vector3d& obs_bearing = _measurement;
+
+        Eigen::Vector3d raw_error = pred_bearing - obs_bearing;
+        double radial_component = raw_error.dot(obs_bearing);
+        Eigen::Vector3d tangent_error = raw_error - radial_component * obs_bearing;
+
+        _error[0] = tangent_error[0];
+        _error[1] = tangent_error[1];
+    }
+
+    bool isDepthPositive() { return true; }
+
+    virtual void linearizeOplus();
+
+    GeometricCamera* pCamera;
+    g2o::SE3Quat mTrl;
 };
 
 }

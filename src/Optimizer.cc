@@ -259,17 +259,35 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
     vector<ORB_SLAM3::EdgeSE3ProjectXYZToBody*> vpEdgesBody;
     vpEdgesBody.reserve(nExpectedSize);
 
+    vector<ORB_SLAM3::EdgeSE3ProjectEquirect*> vpEdgesMonoBearing;
+    vpEdgesMonoBearing.reserve(nExpectedSize);
+
+    vector<ORB_SLAM3::EdgeSE3ProjectEquirectToBody*> vpEdgesBodyBearing;
+    vpEdgesBodyBearing.reserve(nExpectedSize);
+
     vector<KeyFrame*> vpEdgeKFMono;
     vpEdgeKFMono.reserve(nExpectedSize);
 
     vector<KeyFrame*> vpEdgeKFBody;
     vpEdgeKFBody.reserve(nExpectedSize);
 
+    vector<KeyFrame*> vpEdgeKFMonoBearing;
+    vpEdgeKFMonoBearing.reserve(nExpectedSize);
+
+    vector<KeyFrame*> vpEdgeKFBodyBearing;
+    vpEdgeKFBodyBearing.reserve(nExpectedSize);
+
     vector<MapPoint*> vpMapPointEdgeMono;
     vpMapPointEdgeMono.reserve(nExpectedSize);
 
     vector<MapPoint*> vpMapPointEdgeBody;
     vpMapPointEdgeBody.reserve(nExpectedSize);
+
+    vector<MapPoint*> vpMapPointEdgeMonoBearing;
+    vpMapPointEdgeMonoBearing.reserve(nExpectedSize);
+
+    vector<MapPoint*> vpMapPointEdgeBodyBearing;
+    vpMapPointEdgeBodyBearing.reserve(nExpectedSize);
 
     vector<g2o::EdgeStereoSE3ProjectXYZ*> vpEdgesStereo;
     vpEdgesStereo.reserve(nExpectedSize);
@@ -332,32 +350,64 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
             if(leftIndex != -1 && pKF->mvuRight[get<0>(mit->second)]<0)
             {
                 const cv::KeyPoint &kpUn = pKF->mvKeysUn[leftIndex];
-
-                Eigen::Matrix<double,2,1> obs;
-                obs << kpUn.pt.x, kpUn.pt.y;
-
-                ORB_SLAM3::EdgeSE3ProjectXYZ* e = new ORB_SLAM3::EdgeSE3ProjectXYZ();
-
-                e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
-                e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
-                e->setMeasurement(obs);
                 const float &invSigma2 = pKF->mvInvLevelSigma2[kpUn.octave];
-                e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                const bool bEquirect = IsEquirect(pKF->mpCamera);
 
-                if(bRobust)
-                {
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuber2D);
+                if(bEquirect) {
+                    // Stella-vslam aligned: use pixel coordinates as measurement
+                    Eigen::Matrix<double,2,1> obs;
+                    obs << kpUn.pt.x, kpUn.pt.y;
+
+                    ORB_SLAM3::EdgeSE3ProjectEquirect* e = new ORB_SLAM3::EdgeSE3ProjectEquirect();
+
+                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                    e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
+                    e->setMeasurement(obs);
+                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                    e->cols = pKF->mpCamera->getParameter(0);  // image width
+                    e->rows = pKF->mpCamera->getParameter(1);  // image height
+
+                    if(bRobust)
+                    {
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuber2D);
+                    }
+
+                    e->pCamera = pKF->mpCamera;
+
+                    optimizer.addEdge(e);
+
+                    vpEdgesMonoBearing.push_back(e);
+                    vpEdgeKFMonoBearing.push_back(pKF);
+                    vpMapPointEdgeMonoBearing.push_back(pMP);
                 }
+                else {
+                    Eigen::Matrix<double,2,1> obs;
+                    obs << kpUn.pt.x, kpUn.pt.y;
 
-                e->pCamera = pKF->mpCamera;
+                    ORB_SLAM3::EdgeSE3ProjectXYZ* e = new ORB_SLAM3::EdgeSE3ProjectXYZ();
 
-                optimizer.addEdge(e);
+                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                    e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
+                    e->setMeasurement(obs);
+                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
 
-                vpEdgesMono.push_back(e);
-                vpEdgeKFMono.push_back(pKF);
-                vpMapPointEdgeMono.push_back(pMP);
+                    if(bRobust)
+                    {
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuber2D);
+                    }
+
+                    e->pCamera = pKF->mpCamera;
+
+                    optimizer.addEdge(e);
+
+                    vpEdgesMono.push_back(e);
+                    vpEdgeKFMono.push_back(pKF);
+                    vpMapPointEdgeMono.push_back(pMP);
+                }
             }
             else if(leftIndex != -1 && pKF->mvuRight[leftIndex] >= 0) //Stereo observation
             {
@@ -402,31 +452,62 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
                 if(rightIndex != -1 && rightIndex < pKF->mvKeysRight.size()){
                     rightIndex -= pKF->NLeft;
 
-                    Eigen::Matrix<double,2,1> obs;
                     cv::KeyPoint kp = pKF->mvKeysRight[rightIndex];
-                    obs << kp.pt.x, kp.pt.y;
-
-                    ORB_SLAM3::EdgeSE3ProjectXYZToBody *e = new ORB_SLAM3::EdgeSE3ProjectXYZToBody();
-
-                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
-                    e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
-                    e->setMeasurement(obs);
                     const float &invSigma2 = pKF->mvInvLevelSigma2[kp.octave];
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                    const bool bEquirect2 = IsEquirect(pKF->mpCamera2);
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuber2D);
+                    Sophus::SE3f Trl = pKF->GetRelativePoseTrl();
+                    g2o::SE3Quat mTrl_g2o(Trl.unit_quaternion().cast<double>(), Trl.translation().cast<double>());
 
-                    Sophus::SE3f Trl = pKF-> GetRelativePoseTrl();
-                    e->mTrl = g2o::SE3Quat(Trl.unit_quaternion().cast<double>(), Trl.translation().cast<double>());
+                    if(bEquirect2) {
+                        // Stella-vslam aligned: use pixel coordinates
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kp.pt.x, kp.pt.y;
 
-                    e->pCamera = pKF->mpCamera2;
+                        ORB_SLAM3::EdgeSE3ProjectEquirectToBody *e = new ORB_SLAM3::EdgeSE3ProjectEquirectToBody();
 
-                    optimizer.addEdge(e);
-                    vpEdgesBody.push_back(e);
-                    vpEdgeKFBody.push_back(pKF);
-                    vpMapPointEdgeBody.push_back(pMP);
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
+                        e->setMeasurement(obs);
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        e->cols = pKF->mpCamera2->getParameter(0);
+                        e->rows = pKF->mpCamera2->getParameter(1);
+
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuber2D);
+
+                        e->mTrl = mTrl_g2o;
+                        e->pCamera = pKF->mpCamera2;
+
+                        optimizer.addEdge(e);
+                        vpEdgesBodyBearing.push_back(e);
+                        vpEdgeKFBodyBearing.push_back(pKF);
+                        vpMapPointEdgeBodyBearing.push_back(pMP);
+                    }
+                    else {
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kp.pt.x, kp.pt.y;
+
+                        ORB_SLAM3::EdgeSE3ProjectXYZToBody *e = new ORB_SLAM3::EdgeSE3ProjectXYZToBody();
+
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
+                        e->setMeasurement(obs);
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuber2D);
+
+                        e->mTrl = mTrl_g2o;
+                        e->pCamera = pKF->mpCamera2;
+
+                        optimizer.addEdge(e);
+                        vpEdgesBody.push_back(e);
+                        vpEdgeKFBody.push_back(pKF);
+                        vpMapPointEdgeBody.push_back(pMP);
+                    }
                 }
             }
         }
@@ -983,6 +1064,8 @@ void Optimizer::FullInertialBA(Map *pMap, int its, const bool bFixLocal, const l
 
 int Optimizer::PoseOptimization(Frame *pFrame)
 {
+    const bool bEquirect = (pFrame && pFrame->mpCamera && pFrame->mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+
     g2o::SparseOptimizer optimizer;
     g2o::BlockSolver_6_3::LinearSolverType * linearSolver;
 
@@ -1008,11 +1091,18 @@ int Optimizer::PoseOptimization(Frame *pFrame)
 
     vector<ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose*> vpEdgesMono;
     vector<ORB_SLAM3::EdgeSE3ProjectXYZOnlyPoseToBody *> vpEdgesMono_FHR;
+    vector<ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPose*> vpEdgesMonoBearing;
+    vector<ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPoseToBody*> vpEdgesMonoBearing_FHR;
     vector<size_t> vnIndexEdgeMono, vnIndexEdgeRight;
+    vector<size_t> vnIndexEdgeMonoBearing, vnIndexEdgeRightBearing;
     vpEdgesMono.reserve(N);
     vpEdgesMono_FHR.reserve(N);
+    vpEdgesMonoBearing.reserve(N);
+    vpEdgesMonoBearing_FHR.reserve(N);
     vnIndexEdgeMono.reserve(N);
     vnIndexEdgeRight.reserve(N);
+    vnIndexEdgeMonoBearing.reserve(N);
+    vnIndexEdgeRightBearing.reserve(N);
 
     vector<g2o::EdgeStereoSE3ProjectXYZOnlyPose*> vpEdgesStereo;
     vector<size_t> vnIndexEdgeStereo;
@@ -1038,28 +1128,58 @@ int Optimizer::PoseOptimization(Frame *pFrame)
                     nInitialCorrespondences++;
                     pFrame->mvbOutlier[i] = false;
 
-                    Eigen::Matrix<double,2,1> obs;
                     const cv::KeyPoint &kpUn = pFrame->mvKeysUn[i];
-                    obs << kpUn.pt.x, kpUn.pt.y;
 
-                    ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose* e = new ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose();
+                    if(bEquirect) {
+                        // Stella-vslam aligned: use pixel coordinates
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
 
-                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(0)));
-                    e->setMeasurement(obs);
-                    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPose* e = new ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPose();
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(deltaMono);
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(0)));
+                        e->setMeasurement(obs);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        e->cols = pFrame->mpCamera->getParameter(0);
+                        e->rows = pFrame->mpCamera->getParameter(1);
 
-                    e->pCamera = pFrame->mpCamera;
-                    e->Xw = pMP->GetWorldPos().cast<double>();
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(deltaMono);
 
-                    optimizer.addEdge(e);
+                        e->pCamera = pFrame->mpCamera;
+                        e->Xw = pMP->GetWorldPos().cast<double>();
 
-                    vpEdgesMono.push_back(e);
-                    vnIndexEdgeMono.push_back(i);
+                        optimizer.addEdge(e);
+
+                        vpEdgesMonoBearing.push_back(e);
+                        vnIndexEdgeMonoBearing.push_back(i);
+                    }
+                    else {
+                        // Pinhole/Fisheye: use pixel-based edge
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
+
+                        ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose* e = new ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose();
+
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(0)));
+                        e->setMeasurement(obs);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(deltaMono);
+
+                        e->pCamera = pFrame->mpCamera;
+                        e->Xw = pMP->GetWorldPos().cast<double>();
+
+                        optimizer.addEdge(e);
+
+                        vpEdgesMono.push_back(e);
+                        vnIndexEdgeMono.push_back(i);
+                    }
                 }
                 else  // Stereo observation
                 {
@@ -1107,56 +1227,114 @@ int Optimizer::PoseOptimization(Frame *pFrame)
 
                     pFrame->mvbOutlier[i] = false;
 
-                    Eigen::Matrix<double, 2, 1> obs;
-                    obs << kpUn.pt.x, kpUn.pt.y;
+                    if(bEquirect) {
+                        // Stella-vslam aligned: use pixel coordinates
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
 
-                    ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose *e = new ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose();
+                        ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPose *e = new ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPose();
 
-                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(optimizer.vertex(0)));
-                    e->setMeasurement(obs);
-                    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
-                    e->setInformation(Eigen::Matrix2d::Identity() * invSigma2);
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(optimizer.vertex(0)));
+                        e->setMeasurement(obs);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
+                        e->setInformation(Eigen::Matrix2d::Identity() * invSigma2);
+                        e->cols = pFrame->mpCamera->getParameter(0);
+                        e->rows = pFrame->mpCamera->getParameter(1);
 
-                    g2o::RobustKernelHuber *rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(deltaMono);
+                        g2o::RobustKernelHuber *rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(deltaMono);
 
-                    e->pCamera = pFrame->mpCamera;
-                    e->Xw = pMP->GetWorldPos().cast<double>();
+                        e->pCamera = pFrame->mpCamera;
+                        e->Xw = pMP->GetWorldPos().cast<double>();
 
-                    optimizer.addEdge(e);
+                        optimizer.addEdge(e);
 
-                    vpEdgesMono.push_back(e);
-                    vnIndexEdgeMono.push_back(i);
+                        vpEdgesMonoBearing.push_back(e);
+                        vnIndexEdgeMonoBearing.push_back(i);
+                    }
+                    else {
+                        Eigen::Matrix<double, 2, 1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
+
+                        ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose *e = new ORB_SLAM3::EdgeSE3ProjectXYZOnlyPose();
+
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(optimizer.vertex(0)));
+                        e->setMeasurement(obs);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
+                        e->setInformation(Eigen::Matrix2d::Identity() * invSigma2);
+
+                        g2o::RobustKernelHuber *rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(deltaMono);
+
+                        e->pCamera = pFrame->mpCamera;
+                        e->Xw = pMP->GetWorldPos().cast<double>();
+
+                        optimizer.addEdge(e);
+
+                        vpEdgesMono.push_back(e);
+                        vnIndexEdgeMono.push_back(i);
+                    }
                 }
-                else {
+                else {  //Right camera observation
                     kpUn = pFrame->mvKeysRight[i - pFrame->Nleft];
-
-                    Eigen::Matrix<double, 2, 1> obs;
-                    obs << kpUn.pt.x, kpUn.pt.y;
 
                     pFrame->mvbOutlier[i] = false;
 
-                    ORB_SLAM3::EdgeSE3ProjectXYZOnlyPoseToBody *e = new ORB_SLAM3::EdgeSE3ProjectXYZOnlyPoseToBody();
+                    const bool bEquirect2 = (pFrame->mpCamera2 && pFrame->mpCamera2->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
 
-                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(optimizer.vertex(0)));
-                    e->setMeasurement(obs);
-                    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
-                    e->setInformation(Eigen::Matrix2d::Identity() * invSigma2);
+                    if(bEquirect2) {
+                        // Stella-vslam aligned: use pixel coordinates
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
 
-                    g2o::RobustKernelHuber *rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(deltaMono);
+                        ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPoseToBody *e = new ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPoseToBody();
 
-                    e->pCamera = pFrame->mpCamera2;
-                    e->Xw = pMP->GetWorldPos().cast<double>();
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(optimizer.vertex(0)));
+                        e->setMeasurement(obs);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
+                        e->setInformation(Eigen::Matrix2d::Identity() * invSigma2);
+                        e->cols = pFrame->mpCamera2->getParameter(0);
+                        e->rows = pFrame->mpCamera2->getParameter(1);
 
-                    e->mTrl = g2o::SE3Quat(pFrame->GetRelativePoseTrl().unit_quaternion().cast<double>(), pFrame->GetRelativePoseTrl().translation().cast<double>());
+                        g2o::RobustKernelHuber *rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(deltaMono);
 
-                    optimizer.addEdge(e);
+                        e->pCamera = pFrame->mpCamera2;
+                        e->Xw = pMP->GetWorldPos().cast<double>();
+                        e->mTrl = g2o::SE3Quat(pFrame->GetRelativePoseTrl().unit_quaternion().cast<double>(), pFrame->GetRelativePoseTrl().translation().cast<double>());
 
-                    vpEdgesMono_FHR.push_back(e);
-                    vnIndexEdgeRight.push_back(i);
+                        optimizer.addEdge(e);
+
+                        vpEdgesMonoBearing_FHR.push_back(e);
+                        vnIndexEdgeRightBearing.push_back(i);
+                    }
+                    else {
+                        Eigen::Matrix<double, 2, 1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
+
+                        ORB_SLAM3::EdgeSE3ProjectXYZOnlyPoseToBody *e = new ORB_SLAM3::EdgeSE3ProjectXYZOnlyPoseToBody();
+
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(optimizer.vertex(0)));
+                        e->setMeasurement(obs);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave];
+                        e->setInformation(Eigen::Matrix2d::Identity() * invSigma2);
+
+                        g2o::RobustKernelHuber *rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(deltaMono);
+
+                        e->pCamera = pFrame->mpCamera2;
+                        e->Xw = pMP->GetWorldPos().cast<double>();
+                        e->mTrl = g2o::SE3Quat(pFrame->GetRelativePoseTrl().unit_quaternion().cast<double>(), pFrame->GetRelativePoseTrl().translation().cast<double>());
+
+                        optimizer.addEdge(e);
+
+                        vpEdgesMono_FHR.push_back(e);
+                        vnIndexEdgeRight.push_back(i);
+                    }
                 }
             }
         }
@@ -1168,8 +1346,8 @@ int Optimizer::PoseOptimization(Frame *pFrame)
 
     // We perform 4 optimizations, after each optimization we classify observation as inlier/outlier
     // At the next optimization, outliers are not included, but at the end they can be classified as inliers again.
-    const float chi2Mono[4]={5.991,5.991,5.991,5.991};
-    const float chi2Stereo[4]={7.815,7.815,7.815, 7.815};
+    const float chi2Mono[4] = {5.991f, 5.991f, 5.991f, 5.991f};
+const float chi2Stereo[4]={7.815,7.815,7.815, 7.815};
     const int its[4]={10,10,10,10};    
 
     int nBad=0;
@@ -1216,6 +1394,65 @@ int Optimizer::PoseOptimization(Frame *pFrame)
             ORB_SLAM3::EdgeSE3ProjectXYZOnlyPoseToBody* e = vpEdgesMono_FHR[i];
 
             const size_t idx = vnIndexEdgeRight[i];
+
+            if(pFrame->mvbOutlier[idx])
+            {
+                e->computeError();
+            }
+
+            const float chi2 = e->chi2();
+
+            if(chi2>chi2Mono[it])
+            {
+                pFrame->mvbOutlier[idx]=true;
+                e->setLevel(1);
+                nBad++;
+            }
+            else
+            {
+                pFrame->mvbOutlier[idx]=false;
+                e->setLevel(0);
+            }
+
+            if(it==2)
+                e->setRobustKernel(0);
+        }
+
+        // Bearing-based edges for equirectangular cameras
+        for(size_t i=0, iend=vpEdgesMonoBearing.size(); i<iend; i++)
+        {
+            ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPose* e = vpEdgesMonoBearing[i];
+
+            const size_t idx = vnIndexEdgeMonoBearing[i];
+
+            if(pFrame->mvbOutlier[idx])
+            {
+                e->computeError();
+            }
+
+            const float chi2 = e->chi2();
+
+            if(chi2>chi2Mono[it])
+            {
+                pFrame->mvbOutlier[idx]=true;
+                e->setLevel(1);
+                nBad++;
+            }
+            else
+            {
+                pFrame->mvbOutlier[idx]=false;
+                e->setLevel(0);
+            }
+
+            if(it==2)
+                e->setRobustKernel(0);
+        }
+
+        for(size_t i=0, iend=vpEdgesMonoBearing_FHR.size(); i<iend; i++)
+        {
+            ORB_SLAM3::EdgeSE3ProjectEquirectOnlyPoseToBody* e = vpEdgesMonoBearing_FHR[i];
+
+            const size_t idx = vnIndexEdgeRightBearing[i];
 
             if(pFrame->mvbOutlier[idx])
             {
@@ -1442,17 +1679,35 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
     vector<ORB_SLAM3::EdgeSE3ProjectXYZToBody*> vpEdgesBody;
     vpEdgesBody.reserve(nExpectedSize);
 
+    vector<ORB_SLAM3::EdgeSE3ProjectEquirect*> vpEdgesMonoBearing;
+    vpEdgesMonoBearing.reserve(nExpectedSize);
+
+    vector<ORB_SLAM3::EdgeSE3ProjectEquirectToBody*> vpEdgesBodyBearing;
+    vpEdgesBodyBearing.reserve(nExpectedSize);
+
     vector<KeyFrame*> vpEdgeKFMono;
     vpEdgeKFMono.reserve(nExpectedSize);
 
     vector<KeyFrame*> vpEdgeKFBody;
     vpEdgeKFBody.reserve(nExpectedSize);
 
+    vector<KeyFrame*> vpEdgeKFMonoBearing;
+    vpEdgeKFMonoBearing.reserve(nExpectedSize);
+
+    vector<KeyFrame*> vpEdgeKFBodyBearing;
+    vpEdgeKFBodyBearing.reserve(nExpectedSize);
+
     vector<MapPoint*> vpMapPointEdgeMono;
     vpMapPointEdgeMono.reserve(nExpectedSize);
 
     vector<MapPoint*> vpMapPointEdgeBody;
     vpMapPointEdgeBody.reserve(nExpectedSize);
+
+    vector<MapPoint*> vpMapPointEdgeMonoBearing;
+    vpMapPointEdgeMonoBearing.reserve(nExpectedSize);
+
+    vector<MapPoint*> vpMapPointEdgeBodyBearing;
+    vpMapPointEdgeBodyBearing.reserve(nExpectedSize);
 
     vector<g2o::EdgeStereoSE3ProjectXYZ*> vpEdgesStereo;
     vpEdgesStereo.reserve(nExpectedSize);
@@ -1543,27 +1798,56 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
                 if(leftIndex != -1 && pKFi->mvuRight[get<0>(mit->second)]<0)
                 {
                     const cv::KeyPoint &kpUn = pKFi->mvKeysUn[leftIndex];
-                    Eigen::Matrix<double,2,1> obs;
-                    obs << kpUn.pt.x, kpUn.pt.y;
-
-                    ORB_SLAM3::EdgeSE3ProjectXYZ* e = new ORB_SLAM3::EdgeSE3ProjectXYZ();
-
-                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
-                    e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
-                    e->setMeasurement(obs);
                     const float &invSigma2 = pKFi->mvInvLevelSigma2[kpUn.octave];
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                    const bool bEquirect = IsEquirect(pKFi->mpCamera);
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuberMono);
+                    if(bEquirect) {
+                        // Stella-vslam aligned: use pixel coordinates
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
 
-                    e->pCamera = pKFi->mpCamera;
+                        ORB_SLAM3::EdgeSE3ProjectEquirect* e = new ORB_SLAM3::EdgeSE3ProjectEquirect();
 
-                    optimizer.addEdge(e);
-                    vpEdgesMono.push_back(e);
-                    vpEdgeKFMono.push_back(pKFi);
-                    vpMapPointEdgeMono.push_back(pMP);
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                        e->setMeasurement(obs);
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        e->cols = pKFi->mpCamera->getParameter(0);
+                        e->rows = pKFi->mpCamera->getParameter(1);
+
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
+
+                        e->pCamera = pKFi->mpCamera;
+
+                        optimizer.addEdge(e);
+                        vpEdgesMonoBearing.push_back(e);
+                        vpEdgeKFMonoBearing.push_back(pKFi);
+                        vpMapPointEdgeMonoBearing.push_back(pMP);
+                    }
+                    else {
+                        Eigen::Matrix<double,2,1> obs;
+                        obs << kpUn.pt.x, kpUn.pt.y;
+
+                        ORB_SLAM3::EdgeSE3ProjectXYZ* e = new ORB_SLAM3::EdgeSE3ProjectXYZ();
+
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                        e->setMeasurement(obs);
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
+
+                        e->pCamera = pKFi->mpCamera;
+
+                        optimizer.addEdge(e);
+                        vpEdgesMono.push_back(e);
+                        vpEdgeKFMono.push_back(pKFi);
+                        vpMapPointEdgeMono.push_back(pMP);
+                    }
 
                     nEdges++;
                 }
@@ -1607,31 +1891,62 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
                     if(rightIndex != -1 ){
                         rightIndex -= pKFi->NLeft;
 
-                        Eigen::Matrix<double,2,1> obs;
                         cv::KeyPoint kp = pKFi->mvKeysRight[rightIndex];
-                        obs << kp.pt.x, kp.pt.y;
-
-                        ORB_SLAM3::EdgeSE3ProjectXYZToBody *e = new ORB_SLAM3::EdgeSE3ProjectXYZToBody();
-
-                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
-                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
-                        e->setMeasurement(obs);
                         const float &invSigma2 = pKFi->mvInvLevelSigma2[kp.octave];
-                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        const bool bEquirect2 = IsEquirect(pKFi->mpCamera2);
 
-                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                        e->setRobustKernel(rk);
-                        rk->setDelta(thHuberMono);
+                        Sophus::SE3f Trl = pKFi->GetRelativePoseTrl();
+                        g2o::SE3Quat mTrl_g2o(Trl.unit_quaternion().cast<double>(), Trl.translation().cast<double>());
 
-                        Sophus::SE3f Trl = pKFi-> GetRelativePoseTrl();
-                        e->mTrl = g2o::SE3Quat(Trl.unit_quaternion().cast<double>(), Trl.translation().cast<double>());
+                        if(bEquirect2) {
+                            // Stella-vslam aligned: use pixel coordinates
+                            Eigen::Matrix<double,2,1> obs;
+                            obs << kp.pt.x, kp.pt.y;
 
-                        e->pCamera = pKFi->mpCamera2;
+                            ORB_SLAM3::EdgeSE3ProjectEquirectToBody *e = new ORB_SLAM3::EdgeSE3ProjectEquirectToBody();
 
-                        optimizer.addEdge(e);
-                        vpEdgesBody.push_back(e);
-                        vpEdgeKFBody.push_back(pKFi);
-                        vpMapPointEdgeBody.push_back(pMP);
+                            e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                            e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                            e->setMeasurement(obs);
+                            e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                            e->cols = pKFi->mpCamera2->getParameter(0);
+                            e->rows = pKFi->mpCamera2->getParameter(1);
+
+                            g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                            e->setRobustKernel(rk);
+                            rk->setDelta(thHuberMono);
+
+                            e->mTrl = mTrl_g2o;
+                            e->pCamera = pKFi->mpCamera2;
+
+                            optimizer.addEdge(e);
+                            vpEdgesBodyBearing.push_back(e);
+                            vpEdgeKFBodyBearing.push_back(pKFi);
+                            vpMapPointEdgeBodyBearing.push_back(pMP);
+                        }
+                        else {
+                            Eigen::Matrix<double,2,1> obs;
+                            obs << kp.pt.x, kp.pt.y;
+
+                            ORB_SLAM3::EdgeSE3ProjectXYZToBody *e = new ORB_SLAM3::EdgeSE3ProjectXYZToBody();
+
+                            e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                            e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                            e->setMeasurement(obs);
+                            e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+
+                            g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                            e->setRobustKernel(rk);
+                            rk->setDelta(thHuberMono);
+
+                            e->mTrl = mTrl_g2o;
+                            e->pCamera = pKFi->mpCamera2;
+
+                            optimizer.addEdge(e);
+                            vpEdgesBody.push_back(e);
+                            vpEdgeKFBody.push_back(pKFi);
+                            vpMapPointEdgeBody.push_back(pMP);
+                        }
 
                         nEdges++;
                     }
@@ -1707,6 +2022,37 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
         if(e->chi2()>5.991 || !e->isDepthPositive())
         {
             KeyFrame* pKFi = vpEdgeKFBody[i];
+            vToErase.push_back(make_pair(pKFi,pMP));
+        }
+    }
+
+    // Check bearing-based edges for equirectangular cameras
+    for(size_t i=0, iend=vpEdgesMonoBearing.size(); i<iend;i++)
+    {
+        ORB_SLAM3::EdgeSE3ProjectEquirect* e = vpEdgesMonoBearing[i];
+        MapPoint* pMP = vpMapPointEdgeMonoBearing[i];
+
+        if(pMP->isBad())
+            continue;
+
+        if(e->chi2()>5.991 || !e->isDepthPositive())
+        {
+            KeyFrame* pKFi = vpEdgeKFMonoBearing[i];
+            vToErase.push_back(make_pair(pKFi,pMP));
+        }
+    }
+
+    for(size_t i=0, iend=vpEdgesBodyBearing.size(); i<iend;i++)
+    {
+        ORB_SLAM3::EdgeSE3ProjectEquirectToBody* e = vpEdgesBodyBearing[i];
+        MapPoint* pMP = vpMapPointEdgeBodyBearing[i];
+
+        if(pMP->isBad())
+            continue;
+
+        if(e->chi2()>5.991 || !e->isDepthPositive())
+        {
+            KeyFrame* pKFi = vpEdgeKFBodyBearing[i];
             vToErase.push_back(make_pair(pKFi,pMP));
         }
     }
@@ -2499,7 +2845,11 @@ int Optimizer::OptimizeSim3(KeyFrame *pKF1, KeyFrame *pKF2, vector<MapPoint *> &
             continue;
         }
 
-        if(P3D2c(2) < 0)
+        // stella_vslam aligned: skip positive depth check for equirectangular cameras
+        const bool isEquirect1 = IsEquirect(pKF1->mpCamera);
+        const bool isEquirect2 = IsEquirect(pKF2->mpCamera);
+        
+        if(!isEquirect2 && P3D2c(2) < 0)
         {
             Verbose::PrintMess("Sim3: Z coordinate is negative", Verbose::VERBOSITY_DEBUG);
             continue;
@@ -2539,12 +2889,22 @@ int Optimizer::OptimizeSim3(KeyFrame *pKF1, KeyFrame *pKF2, vector<MapPoint *> &
         }
         else
         {
-            float invz = 1/P3D2c(2);
-            float x = P3D2c(0)*invz;
-            float y = P3D2c(1)*invz;
+            // stella_vslam aligned: use camera projection for equirectangular
+            if(isEquirect2)
+            {
+                Eigen::Vector2f uv = pKF2->mpCamera->project(P3D2c);
+                obs2 << uv(0), uv(1);
+                kpUn2 = cv::KeyPoint(cv::Point2f(uv(0), uv(1)), pMP2->mnTrackScaleLevel);
+            }
+            else
+            {
+                float invz = 1/P3D2c(2);
+                float x = P3D2c(0)*invz;
+                float y = P3D2c(1)*invz;
 
-            obs2 << x, y;
-            kpUn2 = cv::KeyPoint(cv::Point2f(x, y), pMP2->mnTrackScaleLevel);
+                obs2 << x, y;
+                kpUn2 = cv::KeyPoint(cv::Point2f(x, y), pMP2->mnTrackScaleLevel);
+            }
 
             inKF2 = false;
             nOutKF2++;
@@ -4963,8 +5323,8 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
 
     // We perform 4 optimizations, after each optimization we classify observation as inlier/outlier
     // At the next optimization, outliers are not included, but at the end they can be classified as inliers again.
-    float chi2Mono[4]={12,7.5,5.991,5.991};
-    float chi2Stereo[4]={15.6,9.8,7.815,7.815};
+    const float chi2Mono[4] = {5.991f, 5.991f, 5.991f, 5.991f};
+    const float chi2Stereo[4] = {7.815f, 7.815f, 7.815f, 7.815f};
 
     int its[4]={10,10,10,10};
 
@@ -5363,8 +5723,8 @@ int Optimizer::PoseInertialOptimizationLastFrame(Frame *pFrame, bool bRecInit)
 
     // We perform 4 optimizations, after each optimization we classify observation as inlier/outlier
     // At the next optimization, outliers are not included, but at the end they can be classified as inliers again.
-    const float chi2Mono[4]={5.991,5.991,5.991,5.991};
-    const float chi2Stereo[4]={15.6f,9.8f,7.815f,7.815f};
+    const float chi2Mono[4] = {5.991f, 5.991f, 5.991f, 5.991f};
+const float chi2Stereo[4] = {7.815f, 7.815f, 7.815f, 7.815f};
     const int its[4]={10,10,10,10};
 
     int nBad=0;

@@ -292,6 +292,10 @@ public:
 
     static bool mbInitialComputations;
 
+    // Preprocessing mask (0 = masked out, 255 = valid)
+    static cv::Mat mMask;
+    static void InitMask(int width, int height, const std::vector<std::vector<float>>& maskRects);
+
     map<long unsigned int, cv::Point2f> mmProjectPoints;
     map<long unsigned int, cv::Point2f> mmMatchedInImage;
 

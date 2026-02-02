@@ -81,6 +81,7 @@ src/OptimizableTypes.cpp
 src/MLPnPsolver.cpp
 src/GeometricTools.cc
 src/TwoViewReconstruction.cc
+src/Essential5ptBearings.cc
 src/Config.cc
 src/Settings.cc
 include/System.h
@@ -111,6 +112,7 @@ include/OptimizableTypes.h
 include/MLPnPsolver.h
 include/GeometricTools.h
 include/TwoViewReconstruction.h
+include/Essential5ptBearings.h
 include/SerializationUtils.h
 include/Config.h
 include/Settings.h)

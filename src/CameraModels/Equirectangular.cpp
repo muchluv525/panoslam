@@ -1,18 +1,20 @@
 #include "Equirectangular.h"
 #include <iostream>
 
-// Bearer-based two-view reconstruction (stella-vslam style) is implemented in TwoViewReconstruction.cc
+// Stella-vslam aligned: bearing-based two-view reconstruction
 // Forward declare here so we don't need to modify headers.
 namespace ORB_SLAM3 {
 bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearings1,
                                     const std::vector<Eigen::Vector3f> &bearings2,
-                                    const std::vector<int> &vMatches21,
+                                    const std::vector<int> &vMatches12,
                                     Sophus::SE3f &T21,
                                     std::vector<cv::Point3f> &vP3D,
                                     std::vector<bool> &vbTriangulated,
-                                    float max_epipolar_angle_rad,
-                                    float max_reproj_angle_rad,
-                                    int ransac_iterations);
+                                    float cos_angle_thr,
+                                    float reproj_err_thr,
+                                    int num_ransac_iters,
+                                    int min_num_triangulated,
+                                    float parallax_deg_thr);
 } // namespace ORB_SLAM3
 
 namespace ORB_SLAM3 {
@@ -153,15 +155,33 @@ bool Equirectangular::epipolarConstrain(GeometricCamera* otherCamera,
 {
     if(!otherCamera) return false;
 
-    // b2^T [t]x R b1 ~ 0
+    // Stella-vslam aligned: bidirectional epipolar check on bearing vectors
+    // E = [t]x R, check both b2^T E b1 and b1^T E^T b2
     const Eigen::Vector3f b1 = this->unprojectEig(kp1.pt);
     const Eigen::Vector3f b2 = otherCamera->unprojectEig(kp2.pt);
 
     const Eigen::Matrix3f E = skew(t12) * R12;
-    const float err = b2.transpose() * E * b1;
-
-    const float th = 3.0f * sigmaLevel * std::sqrt(std::max(unc, 1e-6f));
-    return (std::fabs(err) < th);
+    
+    // Stella-vslam style: compute cos-angle error in both directions
+    // Direction 1: E * b1 gives epipolar plane normal in cam2
+    const Eigen::Vector3f n2 = E * b1;
+    const float norm2 = n2.norm();
+    const float cos_err_2 = (norm2 > 1e-8f) ? (std::fabs(b2.dot(n2)) / norm2) : 1.0f;
+    
+    // Direction 2: E^T * b2 gives epipolar plane normal in cam1
+    const Eigen::Vector3f n1 = E.transpose() * b2;
+    const float norm1 = n1.norm();
+    const float cos_err_1 = (norm1 > 1e-8f) ? (std::fabs(b1.dot(n1)) / norm1) : 1.0f;
+    
+    // Take worst (maximum) error
+    const float worst_cos_err = std::max(cos_err_1, cos_err_2);
+    
+    // Threshold: stella uses cos(1°) ≈ 0.01745 as sin, so cos_thr ≈ sin(1°) ≈ 0.01745
+    // Scale by sigma level for robustness
+    const float cos_thr = std::sin(1.0f * static_cast<float>(M_PI) / 180.0f) * 
+                          (3.0f * std::sqrt(std::max(sigmaLevel, 1e-6f)));
+    
+    return (worst_cos_err < cos_thr);
 }
 
 bool Equirectangular::matchAndtriangulate(const cv::KeyPoint& kp1, const cv::KeyPoint& kp2, GeometricCamera* pOther,
@@ -225,7 +245,7 @@ bool Equirectangular::ReconstructWithTwoViews(const std::vector<cv::KeyPoint>& v
     // Stella-vslam aligned initialization for equirectangular:
     // - use bearing vectors as primary observations
     // - estimate relative pose via Essential(5pt) on bearings with RANSAC
-    // - triangulate with two rays; do NOT enforce positive depth
+    // - triangulate with two rays; do NOT enforce positive depth (depth_is_positive=false)
 
     // Build bearings
     std::vector<Eigen::Vector3f> bearings1(vKeys1.size());
@@ -241,28 +261,32 @@ bool Equirectangular::ReconstructWithTwoViews(const std::vector<cv::KeyPoint>& v
         bearings2[j] = (n > 0.f) ? (b / n) : Eigen::Vector3f(0,0,1);
     }
 
-    // ORB-SLAM3 gives vMatches12 as: index in frame2 for each keypoint in frame1.
-    // Our bearing initializer expects the inverse mapping (frame2 -> frame1),
-    // so we invert it here.
-    std::vector<int> vMatches21(vKeys2.size(), -1);
-    for (int i1 = 0; i1 < (int)vMatches12.size(); ++i1) {
-        const int i2 = vMatches12[i1];
-        if (i2 >= 0 && i2 < (int)vKeys2.size()) {
-            vMatches21[i2] = i1;
-        }
-    }
-
-    // Thresholds aligned with stella-vslam defaults:
-    // - epipolar plane cosine threshold corresponds to ~1 degree
-    // - reprojection checked in bearing-angle space: start with ~2 degrees
+    // Stella-vslam default parameters (from bearing_vector constructor):
+    // - num_ransac_iters = 100
+    // - min_num_triangulated = 50
+    // - parallax_deg_thr = 1.0
+    // - reproj_err_thr = 4.0 (pixels, but we use bearing angle ~0.07 rad for 2048-width equirect)
+    // - cos_angle_thr = cos(1°) ≈ 0.99985 for epipolar check
+    
     constexpr float kDegToRad = static_cast<float>(M_PI / 180.0);
-    const float max_epi_angle = 1.0f * kDegToRad;
-    const float max_reproj_angle = 2.0f * kDegToRad;
-    const int ransac_iters = 2000;
+    
+    // Stella-vslam uses cos(1°) as epipolar threshold
+    const float cos_angle_thr = std::cos(1.0f * kDegToRad);  // ~0.99985
+    
+    // reproj_err_thr: stella uses 4.0 pixels. For equirect, convert to bearing angle.
+    // For a 2048-width equirect: 4 pixels ≈ 4 * (2*PI/2048) ≈ 0.012 rad ≈ 0.7°
+    // We use a slightly larger value for robustness
+    const float reproj_err_thr = 2.0f * kDegToRad;  // ~2° in bearing angle space
+    
+    const int num_ransac_iters = 50;       // reduced for speed
+    const int min_num_triangulated = 50;   // stella default
+    const float parallax_deg_thr = 0.1f;   // further lowered for panoramic (typical: 0.02°-0.22°)
 
-    return ReconstructFromBearingsEquirect(bearings1, bearings2, vMatches21,
+    return ReconstructFromBearingsEquirect(bearings1, bearings2, vMatches12,
                                           T21, vP3D, vbTriangulated,
-                                          max_epi_angle, max_reproj_angle, ransac_iters);
+                                          cos_angle_thr, reproj_err_thr, 
+                                          num_ransac_iters, min_num_triangulated,
+                                          parallax_deg_thr);
 }
 
 } // namespace ORB_SLAM3

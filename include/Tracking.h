@@ -221,6 +221,7 @@ protected:
 
     void CheckReplacedInLastFrame();
     bool TrackReferenceKeyFrame();
+    bool TrackByRobustMatching();  // stella_vslam-aligned fallback
     void UpdateLastFrame();
     bool TrackWithMotionModel();
     bool PredictStateIMU();

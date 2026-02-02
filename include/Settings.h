@@ -125,6 +125,10 @@ namespace ORB_SLAM3 {
         cv::Mat M1r() {return M1r_;}
         cv::Mat M2r() {return M2r_;}
 
+        // Preprocessing mask rectangles: each is [x0, x1, y0, y1] in 0-1 ratio
+        const std::vector<std::vector<float>>& maskRects() const { return maskRects_; }
+        bool hasMask() const { return !maskRects_.empty(); }
+
     private:
         template<typename T>
         T readParameter(cv::FileStorage& fSettings, const std::string& name, bool& found,const bool required = true){
@@ -233,6 +237,11 @@ namespace ORB_SLAM3 {
          * Other stuff
          */
         float thFarPoints_;
+
+        /*
+         * Preprocessing mask
+         */
+        std::vector<std::vector<float>> maskRects_;
 
     };
 };

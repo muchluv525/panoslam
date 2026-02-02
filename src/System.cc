@@ -20,6 +20,7 @@
 
 #include "System.h"
 #include "Converter.h"
+#include "Frame.h"
 #include <opencv2/aruco.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <Eigen/Dense>
@@ -503,6 +504,12 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
     cout << "Seq. Name: " << strSequence << endl;
     mpTracker = new Tracking(this, mpVocabulary, mpFrameDrawer, mpMapDrawer,
                              mpAtlas, mpKeyFrameDatabase, strSettingsFile, mSensor, settings_, strSequence);
+
+    // Initialize preprocessing mask if configured
+    if(settings_ && settings_->hasMask()) {
+        cv::Size imSize = settings_->newImSize();
+        Frame::InitMask(imSize.width, imSize.height, settings_->maskRects());
+    }
 
     //Initialize the Local Mapping thread and launch
     mpLocalMapper = new LocalMapping(this, mpAtlas, mSensor==MONOCULAR || mSensor==IMU_MONOCULAR,

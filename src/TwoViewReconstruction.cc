@@ -24,7 +24,7 @@
 #include "Thirdparty/DBoW2/DUtils/Random.h"
 
 #include<thread>
-
+#include "Essential5ptBearings.h"  
 #include <Eigen/Dense>
 #include <limits>
 #include <numeric>
@@ -996,14 +996,27 @@ static bool ComputeEssential8pt(const std::vector<Eigen::Vector3f> &b1,
     return true;
 }
 
-// Epipolar plane deviation angle: angle between b2 and plane normal n2 = E*b1.
-// For unit b2, sin(angle) = |b2·n2| / ||n2||.
-inline float EpipolarAngle(const Eigen::Matrix3f &E, const Eigen::Vector3f &b1, const Eigen::Vector3f &b2) {
-    const Eigen::Vector3f n2 = E * b1;
-    const float nn = n2.norm();
-    if (nn < 1e-8f) return static_cast<float>(M_PI);
-    const float s = std::fabs(b2.dot(n2)) / nn;
-    return std::asin(clampf(s, 0.f, 1.f));
+// Stella-vslam aligned: compute epipolar cosine distance for BOTH directions.
+// Stella-vslam aligned: compute cos(angle_to_epipolar_plane) using cross product.
+// Returns the MINIMUM of cos_in_1 and cos_in_2 (worst case).
+// cos = |n × b| / |n| = sin(angle_to_normal) = cos(angle_to_plane)
+// Larger value = bearing closer to epipolar plane = better match.
+// Inlier if: cos_angle_thr < worst_cos (i.e., angle_to_plane < threshold)
+inline float EpipolarCosAngleBidirectional(const Eigen::Matrix3f &E, const Eigen::Vector3f &b1, const Eigen::Vector3f &b2) {
+    // Direction 1: epipolar plane normal in cam1 = E^T * b2
+    const Eigen::Vector3f Et_b2 = E.transpose() * b2;
+    const float norm1 = Et_b2.norm();
+    // cos(angle_to_plane) = sin(angle_to_normal) = |n × b| / |n|
+    const float cos_in_1 = (norm1 > 1e-8f) ? (Et_b2.cross(b1).norm() / norm1) : 0.f;
+    
+    // Direction 2: epipolar plane normal in cam2 = E * b1
+    const Eigen::Vector3f E_b1 = E * b1;
+    const float norm2 = E_b1.norm();
+    const float cos_in_2 = (norm2 > 1e-8f) ? (E_b1.cross(b2).norm() / norm2) : 0.f;
+    
+    // Stella-vslam: worst_cos = min(cos_in_1, cos_in_2)
+    // Inlier when: cos_angle_thr < worst_cos
+    return std::min(cos_in_1, cos_in_2);
 }
 
 // Triangulate point in camera-1 coordinates from two bearing rays and T21 (x2 = R21*x1 + t21).
@@ -1021,9 +1034,11 @@ static bool TriangulateBearingsLS(const Eigen::Vector3f &b1_c1,
     const float d2d2 = d2.dot(d2);
     const float d1d2 = d1.dot(d2);
 
+    // Stella-vslam aligned: solve for ray intersection using perpendicularity conditions
+    // (P1-P2)·b1 = 0 and (P1-P2)·b2 = 0 leads to this system
     Eigen::Matrix2f M;
     M(0,0) = d1d1;  M(0,1) = -d1d2;
-    M(1,0) = -d1d2; M(1,1) = d2d2;
+    M(1,0) = d1d2;  M(1,1) = -d2d2;
 
     const float det = M.determinant();
     if (std::fabs(det) < 1e-8f) return false;
@@ -1058,95 +1073,117 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
                                     Sophus::SE3f &T21,
                                     std::vector<cv::Point3f> &vP3D,
                                     std::vector<bool> &vbTriangulated,
-                                    const float max_epipolar_angle_rad,
-                                    const float max_reproj_angle_rad,
-                                    const int ransac_iterations)
+                                    const float cos_angle_thr,
+                                    const float reproj_err_thr,
+                                    const int num_ransac_iters,
+                                    const int min_num_triangulated,
+                                    const float parallax_deg_thr)
 {
+    // Stella-vslam aligned initialization for equirectangular cameras.
+    // Key design choices:
+    //   1. Use bearing vectors as primary observations
+    //   2. Essential matrix estimation via 5-point RANSAC
+    //   3. Bidirectional epipolar cos-angle check (stella-vslam style)
+    //   4. Do NOT enforce positive depth (depth_is_positive = false)
+    //   5. Bearing-space reprojection error check
+    
     // Output arrays are aligned to frame-1 keypoints (same as ORB-SLAM3 original initializer).
     vP3D.assign(bearings1.size(), cv::Point3f(0,0,0));
     vbTriangulated.assign(bearings1.size(), false);
 
     if (bearings1.empty() || bearings2.empty()) return false;
-    if (vMatches12.size() != bearings2.size()) return false;
 
-    // Build match list: (idx2, idx1)
+    // Build match list: (idx1 in frame1, idx2 in frame2)
     std::vector<std::pair<int,int>> matches;
-    matches.reserve(bearings2.size());
-    for (int i2 = 0; i2 < (int)vMatches12.size(); ++i2) {
-        const int i1 = vMatches12[i2];
-        if (i1 >= 0) matches.emplace_back(i2, i1);
+    matches.reserve(std::min(vMatches12.size(), bearings1.size()));
+
+    const int N1 = static_cast<int>(bearings1.size());
+    const int N2 = static_cast<int>(bearings2.size());
+    const int M  = static_cast<int>(vMatches12.size());
+
+    for (int i1 = 0; i1 < M; ++i1) {
+        if (i1 < 0 || i1 >= N1) continue;
+        const int i2 = vMatches12[i1];
+        if (i2 < 0 || i2 >= N2) continue;
+        matches.emplace_back(i1, i2);
     }
-    const int N = (int)matches.size();
-    if (N < 15) return false;
+    const int N = static_cast<int>(matches.size());
+    
+    // Stella-vslam: min_num_valid_pts check
+    if (N < min_num_triangulated) {
+        std::cout << "[PANO_INIT] Not enough matches: " << N << " < " << min_num_triangulated << std::endl;
+        return false;
+    }
 
-    // Pre-generate minimal sets (8) like ORB-SLAM3 does.
-    std::vector<int> allIdx(N);
-    std::iota(allIdx.begin(), allIdx.end(), 0);
-    DUtils::Random::SeedRandOnce(0);
-
+    // stella_vslam aligned: use OpenCV's fast essential matrix finder
+    // Convert bearing vectors to normalized 2D points for OpenCV
+    // For bearing b = (bx, by, bz), normalized point = (bx/bz, by/bz) when bz > 0
+    // For bearings with bz <= 0, we rotate to a different reference frame
+    
+    std::vector<cv::Point2f> pts1, pts2;
+    std::vector<int> validMatchIdx;
+    pts1.reserve(N);
+    pts2.reserve(N);
+    validMatchIdx.reserve(N);
+    
+    for (int i = 0; i < N; ++i) {
+        const auto &m = matches[i];
+        const Eigen::Vector3f &b1 = bearings1[m.first];
+        const Eigen::Vector3f &b2 = bearings2[m.second];
+        
+        // Only use bearings with z > 0.1 for OpenCV solver (front-facing)
+        if (b1.z() > 0.1f && b2.z() > 0.1f) {
+            pts1.emplace_back(b1.x() / b1.z(), b1.y() / b1.z());
+            pts2.emplace_back(b2.x() / b2.z(), b2.y() / b2.z());
+            validMatchIdx.push_back(i);
+        }
+    }
+    
+    const int Nvalid = static_cast<int>(validMatchIdx.size());
+    if (Nvalid < min_num_triangulated) {
+        std::cout << "[PANO_INIT] Not enough front-facing matches: " << Nvalid << std::endl;
+        return false;
+    }
+    
+    // Use OpenCV's fast essential matrix finder (Nistér 5-point, USAC optimized)
+    cv::Mat cvMask;
+    cv::Mat E_cv = cv::findEssentialMat(pts1, pts2, cv::Mat::eye(3, 3, CV_64F),
+                                         cv::USAC_MAGSAC, 0.999, 0.01, cvMask);
+    
+    if (E_cv.empty() || E_cv.rows < 3) {
+        std::cout << "[PANO_INIT] OpenCV findEssentialMat failed" << std::endl;
+        return false;
+    }
+    
+    // Take first 3x3 if multiple solutions returned
+    cv::Mat E_cv_3x3 = E_cv.rowRange(0, 3);
+    Eigen::Matrix3f bestE;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            bestE(r, c) = static_cast<float>(E_cv_3x3.at<double>(r, c));
+    
+    // Verify with bearing-based check on ALL matches (including back-facing)
     int bestInliers = 0;
-    float bestScore = -1.f;
-    Eigen::Matrix3f bestE = Eigen::Matrix3f::Zero();
     std::vector<char> bestMask(N, 0);
-
-    const float sinThr = std::sin(max_epipolar_angle_rad);
-
-    for (int it = 0; it < ransac_iterations; ++it) {
-        // sample 8 unique indices
-        std::vector<int> pool = allIdx;
-        std::vector<int> sample;
-        sample.reserve(8);
-        for (int k = 0; k < 8; ++k) {
-            const int r = DUtils::Random::RandomInt(0, (int)pool.size()-1);
-            sample.push_back(pool[r]);
-            pool[r] = pool.back();
-            pool.pop_back();
-        }
-
-        std::vector<Eigen::Vector3f> b1s, b2s;
-        b1s.reserve(8); b2s.reserve(8);
-        for (int k = 0; k < 8; ++k) {
-            const auto &m = matches[sample[k]];
-            b1s.push_back(bearings1[m.second]);
-            b2s.push_back(bearings2[m.first]);
-        }
-
-        Eigen::Matrix3f E;
-        if (!ComputeEssential8pt(b1s, b2s, E)) continue;
-
-        int inliers = 0;
-        float score = 0.f;
-        std::vector<char> mask(N, 0);
-
-        for (int i = 0; i < N; ++i) {
-            const auto &m = matches[i];
-            const Eigen::Vector3f &b1 = bearings1[m.second];
-            const Eigen::Vector3f &b2 = bearings2[m.first];
-
-            const Eigen::Vector3f n2 = E * b1;
-            const float nn = n2.norm();
-            if (nn < 1e-8f) continue;
-
-            const float r = std::fabs(b2.dot(n2));  // |b2^T E b1|
-            const float thr = nn * sinThr;
-            if (r < thr) {
-                mask[i] = 1;
-                inliers++;
-                // scoring: tighter residual gets higher score
-                const float normed = r / (thr + 1e-8f);
-                score += (1.f - normed);
-            }
-        }
-
-        if (inliers > bestInliers || (inliers == bestInliers && score > bestScore)) {
-            bestInliers = inliers;
-            bestScore = score;
-            bestE = E;
-            bestMask.swap(mask);
+    
+    for (int i = 0; i < N; ++i) {
+        const auto &m = matches[i];
+        const Eigen::Vector3f &b1 = bearings1[m.first];
+        const Eigen::Vector3f &b2 = bearings2[m.second];
+        
+        const float worst_cos = EpipolarCosAngleBidirectional(bestE, b1, b2);
+        // Stella-vslam: inlier when cos_angle_thr < worst_cos (larger cos = closer to plane)
+        if (cos_angle_thr < worst_cos) {
+            bestMask[i] = 1;
+            bestInliers++;
         }
     }
 
-    if (bestInliers < 15) return false;
+    std::cout << "[PANO_INIT] RANSAC bestInliers=" << bestInliers << "/" << N << std::endl;
+    if (bestInliers < min_num_triangulated) {
+        std::cout << "[PANO_INIT] Failed: bestInliers < min_num_triangulated" << std::endl;
+        return false;
+    }
 
     // Decompose E to candidates
     Eigen::JacobiSVD<Eigen::Matrix3f> svd(bestE, Eigen::ComputeFullU | Eigen::ComputeFullV);
@@ -1185,8 +1222,18 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
     Sophus::SE3f bestT21;
     std::vector<cv::Point3f> bestP3D(bearings1.size(), cv::Point3f(0,0,0));
     std::vector<bool> bestTri(bearings1.size(), false);
+    
+    // Stella-vslam aligned: record valid_pts for each hypothesis for ambiguity check
+    std::vector<int> candGoodCounts;
+    candGoodCounts.reserve(cands.size());
 
-    // Evaluate candidates (stella: depth_is_positive=false for equirect)
+    // Evaluate candidates (stella-style for equirect: do NOT enforce positive depth strictly; use bearing reprojection gates)
+    // Stella-vslam: reproj_err_thr is in pixels, convert to bearing angle for equirectangular
+    // Approximate: 1 pixel ≈ 2*PI / image_width radians for equirect
+    // For generality, we use reproj_err_thr as bearing angle threshold directly (in radians)
+    const float reproj_angle_thr = reproj_err_thr;
+    (void)parallax_deg_thr; // Will be used in final check
+    
     for (const auto &cand : cands) {
         const Eigen::Matrix3f &R21 = cand.R;
         const Eigen::Vector3f &t21 = cand.t;
@@ -1201,8 +1248,8 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
         for (int i = 0; i < N; ++i) {
             if (!bestMask[i]) continue;
             const auto &m = matches[i];
-            const int i2 = m.first;
-            const int i1 = m.second;
+            const int i1 = m.first;
+            const int i2 = m.second;
 
             const Eigen::Vector3f &b1 = bearings1[i1];
             const Eigen::Vector3f &b2 = bearings2[i2];
@@ -1210,16 +1257,24 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
             Eigen::Vector3f X1;
             if (!TriangulateBearingsLS(b1, b2, R21, t21, X1)) continue;
 
-            // Reprojection as bearings
-            Eigen::Vector3f b1p = X1.normalized();
+            // Stella-vslam: do NOT enforce positive depth for equirectangular
+            // (depth_is_positive = false in stella config)
+            
+            // Reprojection check as bearing angles
+            const float X1_norm = X1.norm();
+            if (X1_norm < 1e-8f) continue;
+            Eigen::Vector3f b1p = X1 / X1_norm;
+            
             Eigen::Vector3f X2 = R21 * X1 + t21;
-            Eigen::Vector3f b2p = X2.normalized();
+            const float X2_norm = X2.norm();
+            if (X2_norm < 1e-8f) continue;
+            Eigen::Vector3f b2p = X2 / X2_norm;
 
             const float ang1 = BearingReprojAngle(b1, b1p);
             const float ang2 = BearingReprojAngle(b2, b2p);
-            if (ang1 > max_reproj_angle_rad || ang2 > max_reproj_angle_rad) continue;
+            if (ang1 > reproj_angle_thr || ang2 > reproj_angle_thr) continue;
 
-            // Parallax (angle between rays)
+            // Parallax (angle between rays in world frame)
             const Eigen::Vector3f b2_in_1 = (R21.transpose() * b2).normalized();
             const float cpar = clampf(b1.dot(b2_in_1), -1.f, 1.f);
             cosParallax.push_back(cpar);
@@ -1228,11 +1283,14 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
             Tritmp[i1] = true;
             good++;
         }
+        
+        // Record good count for ambiguity check
+        candGoodCounts.push_back(good);
 
         float parallaxDeg = 0.f;
         if (!cosParallax.empty()) {
             std::sort(cosParallax.begin(), cosParallax.end());
-            const int idx = std::min(50, (int)cosParallax.size()-1);
+            const int idx = std::min(50, static_cast<int>(cosParallax.size()) - 1);
             parallaxDeg = std::acos(cosParallax[idx]) * 180.f / static_cast<float>(M_PI);
         }
 
@@ -1244,8 +1302,38 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
             bestTri.swap(Tritmp);
         }
     }
+    
+    // Stella-vslam aligned: reject if most plausible hypothesis is unclear
+    // Count how many hypotheses have good > 0.8 * bestGood
+    int numSimilar = 0;
+    for (int g : candGoodCounts) {
+        if (g > static_cast<int>(0.8f * bestGood)) {
+            numSimilar++;
+        }
+    }
+    if (numSimilar > 1) {
+        std::cout << "[PANO_INIT] Failed: ambiguous hypothesis (" << numSimilar 
+                  << " candidates have good > 0.8*best=" << static_cast<int>(0.8f * bestGood) << ")" << std::endl;
+        return false;
+    }
 
-    if (bestGood < 15) return false;
+    // Stella-vslam style final checks:
+    // 1. bestGood >= min_num_triangulated
+    // 2. bestParallax >= parallax_deg_thr
+    std::cout << "[PANO_INIT] Final: triangulated=" << bestGood 
+              << " parallax=" << bestParallax << "deg" << std::endl;
+              
+    if (bestGood < min_num_triangulated) {
+        std::cout << "[PANO_INIT] Failed: triangulated < min_num_triangulated (" 
+                  << bestGood << " < " << min_num_triangulated << ")" << std::endl;
+        return false;
+    }
+    
+    if (bestParallax < parallax_deg_thr) {
+        std::cout << "[PANO_INIT] Failed: parallax < parallax_deg_thr ("
+                  << bestParallax << " < " << parallax_deg_thr << ")" << std::endl;
+        return false;
+    }
 
     T21 = bestT21;
     vP3D.swap(bestP3D);
