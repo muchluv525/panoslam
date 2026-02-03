@@ -28,6 +28,10 @@
 #include <Eigen/Dense>
 #include <limits>
 #include <numeric>
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <unordered_set>
 
 
 using namespace std;
@@ -1064,6 +1068,409 @@ inline float BearingReprojAngle(const Eigen::Vector3f &b_obs, const Eigen::Vecto
     return std::acos(clampf(b_obs.dot(b_pred_unit), -1.f, 1.f));
 }
 
+
+// -----------------------------------------------------------------------------
+// Stella-vslam aligned essential matrix estimation on bearing vectors
+// - Minimal solver: Stewenius et al. 5-point (libmv-derived) on unit bearings
+// - RANSAC sampling: uniform without replacement (min set size = 5)
+// - Inlier check: epipolar-plane angle threshold = 1 deg (same as stella-vslam)
+// -----------------------------------------------------------------------------
+
+template<typename T>
+using eigen_aligned_vector = std::vector<T, Eigen::aligned_allocator<T>>;
+
+using Mat10_t = Eigen::Matrix<double, 10, 10>;
+using Vec20_t = Eigen::Matrix<double, 1, 20>;
+
+// Polynomial coefficients (GrLex order)
+// [xxx xxy xyy yyy xxz xyz yyz xzz yzz zzz xx xy yy xz yz zz x y z 1]
+enum {
+    coeff_xxx,
+    coeff_xxy,
+    coeff_xyy,
+    coeff_yyy,
+    coeff_xxz,
+    coeff_xyz,
+    coeff_yyz,
+    coeff_xzz,
+    coeff_yzz,
+    coeff_zzz,
+    coeff_xx,
+    coeff_xy,
+    coeff_yy,
+    coeff_xz,
+    coeff_yz,
+    coeff_zz,
+    coeff_x,
+    coeff_y,
+    coeff_z,
+    coeff_1
+};
+
+static Eigen::Matrix<double, 9, 4> FindNullspaceOfEpipolarConstraint(const eigen_aligned_vector<Eigen::Vector3d>& x1,
+                                                                    const eigen_aligned_vector<Eigen::Vector3d>& x2,
+                                                                    bool& success) {
+    Eigen::Matrix<double, 9, 9> epipolar_constraint = Eigen::Matrix<double, 9, 9>::Zero();
+    for (size_t i = 0; i < x1.size(); ++i) {
+        epipolar_constraint.row(static_cast<int>(i))
+            << x2.at(i)(0) * x1.at(i).transpose(),
+               x2.at(i)(1) * x1.at(i).transpose(),
+               x2.at(i)(2) * x1.at(i).transpose();
+    }
+
+    success = false;
+
+    if (x1.size() == 5) {
+        const Eigen::FullPivLU<Eigen::Matrix<double, 9, 9>> lu(epipolar_constraint);
+        const int dim_kernel = lu.dimensionOfKernel();
+        success = (dim_kernel >= 4);
+        if (!success) {
+            return Eigen::Matrix<double, 9, 4>::Zero();
+        }
+        const Eigen::MatrixXd ker = lu.kernel(); // 9 x dim_kernel
+        Eigen::Matrix<double, 9, 4> ns;
+        ns.col(0) = ker.col(0);
+        ns.col(1) = ker.col(1);
+        ns.col(2) = ker.col(2);
+        ns.col(3) = ker.col(3);
+        return ns;
+    }
+    else {
+        const Eigen::JacobiSVD<Eigen::Matrix<double, 9, 9>> svd(
+            epipolar_constraint.transpose() * epipolar_constraint, Eigen::ComputeFullV);
+        success = true;
+        return svd.matrixV().rightCols<4>();
+    }
+}
+
+/**
+ * Multiply two degree-one polynomials of variables x, y, z.
+ * using GrLex order
+ * [... xx xy yy xz yz zz x y z 1]
+ */
+static Vec20_t DegOnePolyProduct(const Vec20_t& poly1, const Vec20_t& poly2) {
+    Vec20_t product = Vec20_t::Zero();
+
+    product(coeff_xx) = poly1(coeff_x) * poly2(coeff_x);
+    product(coeff_xy) = poly1(coeff_x) * poly2(coeff_y) + poly1(coeff_y) * poly2(coeff_x);
+    product(coeff_xz) = poly1(coeff_x) * poly2(coeff_z) + poly1(coeff_z) * poly2(coeff_x);
+    product(coeff_yy) = poly1(coeff_y) * poly2(coeff_y);
+    product(coeff_yz) = poly1(coeff_y) * poly2(coeff_z) + poly1(coeff_z) * poly2(coeff_y);
+    product(coeff_zz) = poly1(coeff_z) * poly2(coeff_z);
+    product(coeff_x)  = poly1(coeff_x) * poly2(coeff_1) + poly1(coeff_1) * poly2(coeff_x);
+    product(coeff_y)  = poly1(coeff_y) * poly2(coeff_1) + poly1(coeff_1) * poly2(coeff_y);
+    product(coeff_z)  = poly1(coeff_z) * poly2(coeff_1) + poly1(coeff_1) * poly2(coeff_z);
+    product(coeff_1)  = poly1(coeff_1) * poly2(coeff_1);
+
+    return product;
+}
+
+/**
+ * Multiply a 2-deg poly, poly1 and a 1-deg poly, poly2 (in x, y, z) using GrLex order
+ * [xxx xxy xyy yyy xxz xyz yyz xzz yzz zzz xx xy yy xz yz zz x y z 1]
+ */
+static Vec20_t DegTwoPolyProduct(const Vec20_t& poly1, const Vec20_t& poly2) {
+    Vec20_t product = Vec20_t::Zero();
+
+    product(coeff_xxx) = poly1(coeff_xx) * poly2(coeff_x);
+    product(coeff_xxy) = poly1(coeff_xx) * poly2(coeff_y) + poly1(coeff_xy) * poly2(coeff_x);
+    product(coeff_xxz) = poly1(coeff_xx) * poly2(coeff_z) + poly1(coeff_xz) * poly2(coeff_x);
+    product(coeff_xyy) = poly1(coeff_xy) * poly2(coeff_y) + poly1(coeff_yy) * poly2(coeff_x);
+    product(coeff_xyz) = poly1(coeff_xy) * poly2(coeff_z) + poly1(coeff_yz) * poly2(coeff_x) + poly1(coeff_xz) * poly2(coeff_y);
+    product(coeff_xzz) = poly1(coeff_xz) * poly2(coeff_z) + poly1(coeff_zz) * poly2(coeff_x);
+    product(coeff_yyy) = poly1(coeff_yy) * poly2(coeff_y);
+    product(coeff_yyz) = poly1(coeff_yy) * poly2(coeff_z) + poly1(coeff_yz) * poly2(coeff_y);
+    product(coeff_yzz) = poly1(coeff_yz) * poly2(coeff_z) + poly1(coeff_zz) * poly2(coeff_y);
+    product(coeff_zzz) = poly1(coeff_zz) * poly2(coeff_z);
+
+    product(coeff_xx) = poly1(coeff_xx) * poly2(coeff_1) + poly1(coeff_x) * poly2(coeff_x);
+    product(coeff_xy) = poly1(coeff_xy) * poly2(coeff_1) + poly1(coeff_x) * poly2(coeff_y) + poly1(coeff_y) * poly2(coeff_x);
+    product(coeff_xz) = poly1(coeff_xz) * poly2(coeff_1) + poly1(coeff_x) * poly2(coeff_z) + poly1(coeff_z) * poly2(coeff_x);
+    product(coeff_yy) = poly1(coeff_yy) * poly2(coeff_1) + poly1(coeff_y) * poly2(coeff_y);
+    product(coeff_yz) = poly1(coeff_yz) * poly2(coeff_1) + poly1(coeff_y) * poly2(coeff_z) + poly1(coeff_z) * poly2(coeff_y);
+    product(coeff_zz) = poly1(coeff_zz) * poly2(coeff_1) + poly1(coeff_z) * poly2(coeff_z);
+
+    product(coeff_x)  = poly1(coeff_x) * poly2(coeff_1) + poly1(coeff_1) * poly2(coeff_x);
+    product(coeff_y)  = poly1(coeff_y) * poly2(coeff_1) + poly1(coeff_1) * poly2(coeff_y);
+    product(coeff_z)  = poly1(coeff_z) * poly2(coeff_1) + poly1(coeff_1) * poly2(coeff_z);
+    product(coeff_1)  = poly1(coeff_1) * poly2(coeff_1);
+
+    return product;
+}
+
+static Eigen::Matrix<double, 10, 20> FormPolynomialConstraintMatrix(const Eigen::Matrix<double, 9, 4>& E_basis) {
+    Vec20_t E[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            E[i][j] = Vec20_t::Zero();
+            E[i][j](coeff_x) = E_basis(3 * i + j, 0);
+            E[i][j](coeff_y) = E_basis(3 * i + j, 1);
+            E[i][j](coeff_z) = E_basis(3 * i + j, 2);
+            E[i][j](coeff_1) = E_basis(3 * i + j, 3);
+        }
+    }
+
+    Eigen::Matrix<double, 10, 20> M;
+    int mrow = 0;
+
+    // det(E) = 0
+    M.row(mrow++) =
+        DegTwoPolyProduct(DegOnePolyProduct(E[0][1], E[1][2]) - DegOnePolyProduct(E[0][2], E[1][1]), E[2][0]) +
+        DegTwoPolyProduct(DegOnePolyProduct(E[0][2], E[1][0]) - DegOnePolyProduct(E[0][0], E[1][2]), E[2][1]) +
+        DegTwoPolyProduct(DegOnePolyProduct(E[0][0], E[1][1]) - DegOnePolyProduct(E[0][1], E[1][0]), E[2][2]);
+
+    // trace constraint: EEtE - 1/2 trace(EEt)E = 0
+    Vec20_t EET[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            if (i <= j) {
+                EET[i][j] = DegOnePolyProduct(E[i][0], E[j][0]) +
+                            DegOnePolyProduct(E[i][1], E[j][1]) +
+                            DegOnePolyProduct(E[i][2], E[j][2]);
+            }
+            else {
+                EET[i][j] = EET[j][i];
+            }
+        }
+    }
+
+    Vec20_t trace = 0.5 * (EET[0][0] + EET[1][1] + EET[2][2]);
+
+    Vec20_t trace_constraint[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            trace_constraint[i][j] = EET[i][j];
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        trace_constraint[i][i] -= trace;
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            M.row(mrow++) =
+                DegTwoPolyProduct(trace_constraint[i][0], E[0][j]) +
+                DegTwoPolyProduct(trace_constraint[i][1], E[1][j]) +
+                DegTwoPolyProduct(trace_constraint[i][2], E[2][j]);
+        }
+    }
+
+    return M;
+}
+
+class EssentialSolverBearingsStewenius {
+public:
+    EssentialSolverBearingsStewenius(const std::vector<Eigen::Vector3f>& bearings_1,
+                                     const std::vector<Eigen::Vector3f>& bearings_2,
+                                     const std::vector<std::pair<int,int>>& matches_12,
+                                     bool use_fixed_seed = false)
+        : bearings_1_(bearings_1), bearings_2_(bearings_2), matches_12_(matches_12) {
+        if (use_fixed_seed) {
+            random_engine_.seed(0u);
+        }
+        else {
+            std::random_device rd;
+            random_engine_.seed(rd());
+        }
+    }
+
+    void FindViaRansac(const unsigned int max_num_iter, const bool recompute = false, const unsigned int min_set_size = 5) {
+        const auto num_matches = static_cast<unsigned int>(matches_12_.size());
+
+        if (num_matches < min_set_size) {
+            solution_is_valid_ = false;
+            return;
+        }
+
+        best_cost_ = std::numeric_limits<float>::max();
+        is_inlier_match_ = std::vector<bool>(num_matches, false);
+
+        eigen_aligned_vector<Eigen::Vector3d> min_set_bearings_1(min_set_size);
+        eigen_aligned_vector<Eigen::Vector3d> min_set_bearings_2(min_set_size);
+
+        std::vector<bool> is_inlier_match_in_sac(num_matches, false);
+
+        for (unsigned int iter = 0; iter < max_num_iter; ++iter) {
+            // 1) sample without replacement
+            const auto indices = CreateRandomArray(min_set_size, 0U, num_matches - 1U);
+
+            for (unsigned int i = 0; i < min_set_size; ++i) {
+                const auto idx = indices.at(i);
+                const auto& m = matches_12_.at(idx);
+                min_set_bearings_1.at(i) = bearings_1_.at(m.first).cast<double>();
+                min_set_bearings_2.at(i) = bearings_2_.at(m.second).cast<double>();
+            }
+
+            // 2) minimal (5pt) -> up to 10 candidate E's
+            std::vector<Eigen::Matrix3f> E_mats;
+            if (min_set_size < 8) {
+                E_mats = ComputeE21Minimal(min_set_bearings_1, min_set_bearings_2);
+            }
+            else {
+                E_mats.push_back(ComputeE21Nonminimal(min_set_bearings_1, min_set_bearings_2));
+            }
+
+            for (const auto& E_in_sac : E_mats) {
+                float cost_in_sac = 0.f;
+                const unsigned int num_inliers = CheckInliers(E_in_sac, is_inlier_match_in_sac, cost_in_sac);
+
+                if (num_inliers > min_set_size && best_cost_ > cost_in_sac) {
+                    best_cost_ = cost_in_sac;
+                    best_E_21_ = E_in_sac;
+                    is_inlier_match_ = is_inlier_match_in_sac;
+                }
+            }
+        }
+
+        solution_is_valid_ = (best_cost_ < std::numeric_limits<float>::max());
+
+        // Stella-vslam bearing initializer calls recompute=false, so we keep this off by default.
+        (void)recompute;
+    }
+
+    bool SolutionIsValid() const { return solution_is_valid_; }
+
+    Eigen::Matrix3f GetBestE21() const { return best_E_21_; }
+
+    std::vector<bool> GetInlierMatches() const { return is_inlier_match_; }
+
+private:
+    std::vector<unsigned int> CreateRandomArray(const unsigned int n, const unsigned int min_v, const unsigned int max_v) {
+        std::uniform_int_distribution<unsigned int> uni(min_v, max_v);
+        std::unordered_set<unsigned int> used;
+        used.reserve(n * 2);
+        std::vector<unsigned int> indices;
+        indices.reserve(n);
+        while (indices.size() < n) {
+            const unsigned int v = uni(random_engine_);
+            if (used.insert(v).second) {
+                indices.push_back(v);
+            }
+        }
+        return indices;
+    }
+
+    static Eigen::Matrix3f ComputeE21Nonminimal(const eigen_aligned_vector<Eigen::Vector3d>& bearings_1,
+                                                const eigen_aligned_vector<Eigen::Vector3d>& bearings_2) {
+        assert(bearings_1.size() == bearings_2.size());
+        const auto num_points = static_cast<int>(bearings_1.size());
+
+        Eigen::Matrix<double, Eigen::Dynamic, 9> A(num_points, 9);
+        for (int i = 0; i < num_points; ++i) {
+            A.block<1,3>(i,0) = bearings_2.at(i)(0) * bearings_1.at(i).transpose();
+            A.block<1,3>(i,3) = bearings_2.at(i)(1) * bearings_1.at(i).transpose();
+            A.block<1,3>(i,6) = bearings_2.at(i)(2) * bearings_1.at(i).transpose();
+        }
+
+        const Eigen::JacobiSVD<Eigen::Matrix<double, Eigen::Dynamic, 9>> init_svd(A, Eigen::ComputeFullV);
+        const Eigen::Matrix<double, 9, 1> v = init_svd.matrixV().col(8);
+        const Eigen::Matrix3d init_E_21 = Eigen::Map<const Eigen::Matrix<double,3,3>>(v.data()).transpose();
+
+        const Eigen::JacobiSVD<Eigen::Matrix3d> svd(init_E_21, Eigen::ComputeFullU | Eigen::ComputeFullV);
+        const Eigen::Matrix3d& U = svd.matrixU();
+        Eigen::Vector3d lambda = svd.singularValues();
+        const Eigen::Matrix3d& V = svd.matrixV();
+
+        lambda(2) = 0.0;
+        const Eigen::Matrix3d E_21 = U * lambda.asDiagonal() * V.transpose();
+        return E_21.cast<float>();
+    }
+
+    static std::vector<Eigen::Matrix3f> ComputeE21Minimal(const eigen_aligned_vector<Eigen::Vector3d>& x1,
+                                                          const eigen_aligned_vector<Eigen::Vector3d>& x2) {
+        std::vector<Eigen::Matrix3f> E_mats;
+        E_mats.reserve(10);
+
+        bool success = false;
+        const Eigen::Matrix<double, 9, 4> E_basis = FindNullspaceOfEpipolarConstraint(x1, x2, success);
+        if (!success) {
+            return E_mats;
+        }
+
+        const Eigen::Matrix<double, 10, 20> constraint_matrix = FormPolynomialConstraintMatrix(E_basis);
+
+        Eigen::FullPivLU<Mat10_t> c_lu(constraint_matrix.block<10, 10>(0, 0));
+        const Mat10_t eliminated_matrix = c_lu.solve(constraint_matrix.block<10, 10>(0, 10));
+
+        Mat10_t action_matrix = Mat10_t::Zero();
+        action_matrix.block<3, 10>(0, 0) = eliminated_matrix.block<3, 10>(0, 0);
+        action_matrix.row(3) = eliminated_matrix.row(4);
+        action_matrix.row(4) = eliminated_matrix.row(5);
+        action_matrix.row(5) = eliminated_matrix.row(7);
+        action_matrix(6, 0) = -1.0;
+        action_matrix(7, 1) = -1.0;
+        action_matrix(8, 3) = -1.0;
+        action_matrix(9, 6) = -1.0;
+
+        Eigen::EigenSolver<Mat10_t> eigensolver(action_matrix);
+        const auto& eig_vecs = eigensolver.eigenvectors();
+        const auto& eig_vals = eigensolver.eigenvalues();
+
+        for (int s = 0; s < 10; ++s) {
+            if (eig_vals(s).imag() != 0) {
+                continue;
+            }
+            Eigen::Matrix3d E;
+            Eigen::Map<Eigen::Matrix<double, 9, 1>>(E.data()) = E_basis * eig_vecs.col(s).tail<4>().real();
+            E_mats.emplace_back(E.transpose().cast<float>());
+        }
+
+        return E_mats;
+    }
+
+    unsigned int CheckInliers(const Eigen::Matrix3f& E_21, std::vector<bool>& is_inlier_match, float& cost) const {
+        unsigned int num_inliers = 0;
+        const auto num_points = static_cast<unsigned int>(matches_12_.size());
+
+        is_inlier_match.assign(num_points, false);
+        cost = 0.f;
+
+        // Stella-vslam: 1 deg threshold in bearing-to-epipolar-plane angle
+        const float cos_angle_thr = std::cos(1.0f * static_cast<float>(M_PI) / 180.0f);
+
+        const Eigen::Matrix3f E_12 = E_21.transpose();
+
+        for (unsigned int i = 0; i < num_points; ++i) {
+            const auto& m = matches_12_.at(i);
+            const Eigen::Vector3f& bearing_1 = bearings_1_.at(m.first);
+            const Eigen::Vector3f& bearing_2 = bearings_2_.at(m.second);
+
+            const Eigen::Vector3f epiplane_in_2 = E_21 * bearing_1;
+            const float n2 = epiplane_in_2.norm();
+            const float cos_in_2 = (n2 > 1e-8f) ? (epiplane_in_2.cross(bearing_2).norm() / n2) : 0.f;
+
+            const Eigen::Vector3f epiplane_in_1 = E_12 * bearing_2;
+            const float n1 = epiplane_in_1.norm();
+            const float cos_in_1 = (n1 > 1e-8f) ? (epiplane_in_1.cross(bearing_1).norm() / n1) : 0.f;
+
+            const float worst_cos_angle = std::min(cos_in_1, cos_in_2);
+
+            if (cos_angle_thr < worst_cos_angle) {
+                is_inlier_match.at(i) = true;
+                cost += 1.0f - worst_cos_angle;
+                num_inliers++;
+            }
+            else {
+                is_inlier_match.at(i) = false;
+                cost += 1.0f - cos_angle_thr;
+            }
+        }
+
+        return num_inliers;
+    }
+
+    const std::vector<Eigen::Vector3f>& bearings_1_;
+    const std::vector<Eigen::Vector3f>& bearings_2_;
+    const std::vector<std::pair<int,int>>& matches_12_;
+
+    bool solution_is_valid_ = false;
+    float best_cost_ = 0.f;
+    Eigen::Matrix3f best_E_21_ = Eigen::Matrix3f::Zero();
+    std::vector<bool> is_inlier_match_;
+    std::mt19937 random_engine_;
+};
+
+
 } // anonymous namespace
 
 
@@ -1115,65 +1522,24 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
         return false;
     }
 
-    // stella_vslam aligned: use OpenCV's fast essential matrix finder
-    // Convert bearing vectors to normalized 2D points for OpenCV
-    // For bearing b = (bx, by, bz), normalized point = (bx/bz, by/bz) when bz > 0
-    // For bearings with bz <= 0, we rotate to a different reference frame
     
-    std::vector<cv::Point2f> pts1, pts2;
-    std::vector<int> validMatchIdx;
-    pts1.reserve(N);
-    pts2.reserve(N);
-    validMatchIdx.reserve(N);
-    
-    for (int i = 0; i < N; ++i) {
-        const auto &m = matches[i];
-        const Eigen::Vector3f &b1 = bearings1[m.first];
-        const Eigen::Vector3f &b2 = bearings2[m.second];
-        
-        // Only use bearings with z > 0.1 for OpenCV solver (front-facing)
-        if (b1.z() > 0.1f && b2.z() > 0.1f) {
-            pts1.emplace_back(b1.x() / b1.z(), b1.y() / b1.z());
-            pts2.emplace_back(b2.x() / b2.z(), b2.y() / b2.z());
-            validMatchIdx.push_back(i);
-        }
-    }
-    
-    const int Nvalid = static_cast<int>(validMatchIdx.size());
-    if (Nvalid < min_num_triangulated) {
-        std::cout << "[PANO_INIT] Not enough front-facing matches: " << Nvalid << std::endl;
+    // Stella-vslam aligned: estimate E with Stewenius 5-point + RANSAC directly on bearing vectors
+    // (no "front-facing" filtering; sampling and scoring follow stella-vslam)
+    EssentialSolverBearingsStewenius essential_solver(bearings1, bearings2, matches, /*use_fixed_seed=*/false);
+    essential_solver.FindViaRansac(static_cast<unsigned int>(num_ransac_iters), /*recompute=*/false, /*min_set_size=*/5);
+
+    if (!essential_solver.SolutionIsValid()) {
+        std::cout << "[PANO_INIT] 5pt RANSAC failed to find a valid E" << std::endl;
         return false;
     }
-    
-    // Use OpenCV's fast essential matrix finder (Nistér 5-point, USAC optimized)
-    cv::Mat cvMask;
-    cv::Mat E_cv = cv::findEssentialMat(pts1, pts2, cv::Mat::eye(3, 3, CV_64F),
-                                         cv::USAC_MAGSAC, 0.999, 0.01, cvMask);
-    
-    if (E_cv.empty() || E_cv.rows < 3) {
-        std::cout << "[PANO_INIT] OpenCV findEssentialMat failed" << std::endl;
-        return false;
-    }
-    
-    // Take first 3x3 if multiple solutions returned
-    cv::Mat E_cv_3x3 = E_cv.rowRange(0, 3);
-    Eigen::Matrix3f bestE;
-    for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 3; ++c)
-            bestE(r, c) = static_cast<float>(E_cv_3x3.at<double>(r, c));
-    
-    // Verify with bearing-based check on ALL matches (including back-facing)
+
+    const Eigen::Matrix3f bestE = essential_solver.GetBestE21();
+    const std::vector<bool> inliers = essential_solver.GetInlierMatches();
+
     int bestInliers = 0;
     std::vector<char> bestMask(N, 0);
-    
     for (int i = 0; i < N; ++i) {
-        const auto &m = matches[i];
-        const Eigen::Vector3f &b1 = bearings1[m.first];
-        const Eigen::Vector3f &b2 = bearings2[m.second];
-        
-        const float worst_cos = EpipolarCosAngleBidirectional(bestE, b1, b2);
-        // Stella-vslam: inlier when cos_angle_thr < worst_cos (larger cos = closer to plane)
-        if (cos_angle_thr < worst_cos) {
+        if (inliers.at(static_cast<size_t>(i))) {
             bestMask[i] = 1;
             bestInliers++;
         }
@@ -1185,7 +1551,7 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
         return false;
     }
 
-    // Decompose E to candidates
+// Decompose E to candidates
     Eigen::JacobiSVD<Eigen::Matrix3f> svd(bestE, Eigen::ComputeFullU | Eigen::ComputeFullV);
     Eigen::Matrix3f U = svd.matrixU();
     Eigen::Matrix3f Vt = svd.matrixV().transpose();

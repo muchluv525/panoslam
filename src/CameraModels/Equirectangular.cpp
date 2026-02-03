@@ -1,5 +1,6 @@
 #include "Equirectangular.h"
 #include <iostream>
+#include <cmath>
 
 // Stella-vslam aligned: bearing-based two-view reconstruction
 // Forward declare here so we don't need to modify headers.
@@ -273,14 +274,19 @@ bool Equirectangular::ReconstructWithTwoViews(const std::vector<cv::KeyPoint>& v
     // Stella-vslam uses cos(1°) as epipolar threshold
     const float cos_angle_thr = std::cos(1.0f * kDegToRad);  // ~0.99985
     
-    // reproj_err_thr: stella uses 4.0 pixels. For equirect, convert to bearing angle.
-    // For a 2048-width equirect: 4 pixels ≈ 4 * (2*PI/2048) ≈ 0.012 rad ≈ 0.7°
-    // We use a slightly larger value for robustness
-    const float reproj_err_thr = 2.0f * kDegToRad;  // ~2° in bearing angle space
-    
-    const int num_ransac_iters = 50;       // reduced for speed
-    const int min_num_triangulated = 50;   // stella default
-    const float parallax_deg_thr = 0.1f;   // further lowered for panoramic (typical: 0.02°-0.22°)
+        // reproj_err_thr: stella uses 4.0 pixels in image space.
+    // In this ORB-SLAM3 bearing-vector initializer, we gate by bearing angle.
+    // Approximate the pixel threshold to an angular threshold on the unit sphere.
+    const float reproj_px_thr = 4.0f;
+    const float du = reproj_px_thr * (2.0f * static_cast<float>(M_PI) / static_cast<float>(width()));
+    const float dv = reproj_px_thr * (static_cast<float>(M_PI) / static_cast<float>(height()));
+    const float reproj_err_thr = std::sqrt(du * du + dv * dv);
+
+    const int num_ransac_iters = 100;      // stella default
+    const int min_num_triangulated = 50;  // stella default
+    const float parallax_deg_thr = 1.0f;  // stella default
+
+
 
     return ReconstructFromBearingsEquirect(bearings1, bearings2, vMatches12,
                                           T21, vP3D, vbTriangulated,

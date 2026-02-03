@@ -68,8 +68,8 @@ static constexpr float kPipeMaxFitRMSEAbs = 0.05f;   // meters
 static constexpr float kPipeMaxFitRMSERel = 0.10f;   // fraction of radius
 
 // Reference radius initialization (require consecutive stable fits)
-static constexpr int   kPipeInitConsecutive   = 3;
-static constexpr float kPipeInitRadiusRelTol  = 0.10f;   // 10% relative difference
+static constexpr int   kPipeInitConsecutive   = 7;
+static constexpr float kPipeInitRadiusRelTol  = 0.05f;   // 10% relative difference
 static constexpr float kPipeInitAxisCosTol    = 0.9848f; // cos(10 deg)
 
 struct PipeScaleState

@@ -24,6 +24,7 @@
 #include <Thirdparty/g2o/g2o/types/sim3.h>
 
 #include <Eigen/Geometry>
+#include <cmath>
 #include <include/CameraModels/GeometricCamera.h>
 
 
@@ -33,16 +34,25 @@ inline bool IsEquirect(const GeometricCamera* cam)
     return cam && (cam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
 }
 
+inline double WrapToHalfRange(double du, double W)
+{
+    if (W <= 0.0) return du;
+
+    // Bring into (-W, W)
+    du = std::fmod(du, W);
+
+    // Choose the shortest delta in [-W/2, W/2]
+    if (du >  0.5 * W) du -= W;
+    if (du < -0.5 * W) du += W;
+    return du;
+}
+
 inline double WrapDuIfEquirect(double du, GeometricCamera* cam)
 {
     if(!IsEquirect(cam)) return du;
 
     const double W = cam->getParameter(0); // equirect: param[0]=width
-    if(W <= 0.0) return du;
-
-    if(du >  0.5 * W) du -= W;
-    if(du < -0.5 * W) du += W;
-    return du;
+    return WrapToHalfRange(du, W);
 }
 
 class  EdgeSE3ProjectXYZOnlyPose: public  g2o::BaseUnaryEdge<2, Eigen::Vector2d, g2o::VertexSE3Expmap>{
@@ -249,14 +259,21 @@ public:
 // Helper function: equirectangular projection (3D camera coords -> 2D pixel)
 inline Eigen::Vector2d projectEquirect(const Eigen::Vector3d& Xc, double cols, double rows) {
     const double L = Xc.norm();
-    if (L < 1e-8) return Eigen::Vector2d(cols/2, rows/2);
-    
+    if (L < 1e-8) return Eigen::Vector2d(cols / 2.0, rows / 2.0);
+
     const double theta = std::atan2(Xc(0), Xc(2));           // [-pi, pi]
     const double phi = -std::asin(Xc(1) / L);                // [-pi/2, pi/2]
-    
-    const double u = cols * (0.5 + theta / (2.0 * M_PI));
+
+    // u in [0, cols) (wrap at seam)
+    double u = cols * (0.5 + theta / (2.0 * M_PI));
+    if (cols > 0.0) {
+        // theta=+pi yields u==cols; map to 0
+        u = std::fmod(u, cols);
+        if (u < 0.0) u += cols;
+    }
+
     const double v = rows * (0.5 - phi / M_PI);
-    
+
     return Eigen::Vector2d(u, v);
 }
 
@@ -283,9 +300,10 @@ public:
         _error = _measurement - pred_pixel;
         
         // Handle wrap-around at image boundary
-        if (_error[0] > cols / 2) _error[0] -= cols;
-        if (_error[0] < -cols / 2) _error[0] += cols;
-    }
+        const double W = (cols > 0.0) ? cols : (pCamera ? pCamera->getParameter(0) : 0.0);
+
+        _error[0] = WrapToHalfRange(_error[0], W);
+}
 
     bool isDepthPositive() {
         return true;  // Equirectangular cameras don't enforce positive depth
@@ -321,9 +339,10 @@ public:
         _error = _measurement - pred_pixel;
         
         // Handle wrap-around
-        if (_error[0] > cols / 2) _error[0] -= cols;
-        if (_error[0] < -cols / 2) _error[0] += cols;
-    }
+        const double W = (cols > 0.0) ? cols : (pCamera ? pCamera->getParameter(0) : 0.0);
+
+        _error[0] = WrapToHalfRange(_error[0], W);
+}
 
     bool isDepthPositive() { return true; }
 
@@ -358,9 +377,10 @@ public:
         _error = _measurement - pred_pixel;
         
         // Handle wrap-around
-        if (_error[0] > cols / 2) _error[0] -= cols;
-        if (_error[0] < -cols / 2) _error[0] += cols;
-    }
+        const double W = (cols > 0.0) ? cols : (pCamera ? pCamera->getParameter(0) : 0.0);
+
+        _error[0] = WrapToHalfRange(_error[0], W);
+}
 
     bool isDepthPositive() { return true; }
 
@@ -393,9 +413,10 @@ public:
         _error = _measurement - pred_pixel;
         
         // Handle wrap-around
-        if (_error[0] > cols / 2) _error[0] -= cols;
-        if (_error[0] < -cols / 2) _error[0] += cols;
-    }
+        const double W = (cols > 0.0) ? cols : (pCamera ? pCamera->getParameter(0) : 0.0);
+
+        _error[0] = WrapToHalfRange(_error[0], W);
+}
 
     bool isDepthPositive() { return true; }
 

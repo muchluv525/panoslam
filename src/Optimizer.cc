@@ -21,6 +21,7 @@
 
 
 #include <complex>
+#include <cmath>
 
 #include <Eigen/StdVector>
 #include <Eigen/Dense>
@@ -73,6 +74,7 @@ struct PipeBAData
 };
 
 PipeBAData g_pipeBA;
+
 
 } // anonymous
 
