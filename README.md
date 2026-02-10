@@ -1,235 +1,271 @@
-# ORB-SLAM3
+# ORB-SLAM3 on Ubuntu 24.04 部署与踩坑记录（zzx 版本）
 
-### V1.0, December 22th, 2021
-**Authors:** Carlos Campos, Richard Elvira, Juan J. Gómez Rodríguez, [José M. M. Montiel](http://webdiis.unizar.es/~josemari/), [Juan D. Tardos](http://webdiis.unizar.es/~jdtardos/).
+> 适用环境：Ubuntu 24.04（X11 桌面），手动 `cmake && make` 构建 ORB-SLAM3  
+> 目标：把“需要的依赖 + 构建步骤 + 常见问题与解法”固化成一份可复用的 README
 
-The [Changelog](https://github.com/UZ-SLAMLab/ORB_SLAM3/blob/master/Changelog.md) describes the features of each version.
+---
 
-ORB-SLAM3 is the first real-time SLAM library able to perform **Visual, Visual-Inertial and Multi-Map SLAM** with **monocular, stereo and RGB-D** cameras, using **pin-hole and fisheye** lens models. In all sensor configurations, ORB-SLAM3 is as robust as the best systems available in the literature, and significantly more accurate. 
+## 目录
+- [1. 依赖清单](#1-依赖清单)
+- [2. 获取源码](#2-获取源码)
+- [3. （可选但推荐）编译并安装 Pangolin](#3-可选但推荐编译并安装-pangolin)
+- [4. 构建 ORB-SLAM3](#4-构建-orb-slam3)
+- [5. 本项目已做过的关键改动记录](#5-本项目已做过的关键改动记录)
+- [6. Viewer（Pangolin 窗口）确认与排查](#6-viewerpangolin-窗口确认与排查)
+- [7. 调试相关常见坑](#7-调试相关常见坑)
+- [8. 附：常用检查命令](#8-附常用检查命令)
+- [9. 参考](#9-参考)
 
-We provide examples to run ORB-SLAM3 in the [EuRoC dataset](http://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets) using stereo or monocular, with or without IMU, and in the [TUM-VI dataset](https://vision.in.tum.de/data/datasets/visual-inertial-dataset) using fisheye stereo or monocular, with or without IMU. Videos of some example executions can be found at [ORB-SLAM3 channel](https://www.youtube.com/channel/UCXVt-kXG6T95Z4tVaYlU80Q).
+---
 
-This software is based on [ORB-SLAM2](https://github.com/raulmur/ORB_SLAM2) developed by [Raul Mur-Artal](http://webdiis.unizar.es/~raulmur/), [Juan D. Tardos](http://webdiis.unizar.es/~jdtardos/), [J. M. M. Montiel](http://webdiis.unizar.es/~josemari/) and [Dorian Galvez-Lopez](http://doriangalvez.com/) ([DBoW2](https://github.com/dorian3d/DBoW2)).
+## 1. 依赖清单
 
-<a href="https://youtu.be/HyLNq-98LRo" target="_blank"><img src="https://img.youtube.com/vi/HyLNq-98LRo/0.jpg" 
-alt="ORB-SLAM3" width="240" height="180" border="10" /></a>
+> 说明：你这次踩坑主要集中在 **Pangolin / OpenGL / X11 / DISPLAY**。下面给的是“能编译、能弹 Viewer、少踩坑”的组合。
 
-### Related Publications:
-
-[ORB-SLAM3] Carlos Campos, Richard Elvira, Juan J. Gómez Rodríguez, José M. M. Montiel and Juan D. Tardós, **ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual-Inertial and Multi-Map SLAM**, *IEEE Transactions on Robotics 37(6):1874-1890, Dec. 2021*. **[PDF](https://arxiv.org/abs/2007.11898)**.
-
-[IMU-Initialization] Carlos Campos, J. M. M. Montiel and Juan D. Tardós, **Inertial-Only Optimization for Visual-Inertial Initialization**, *ICRA 2020*. **[PDF](https://arxiv.org/pdf/2003.05766.pdf)**
-
-[ORBSLAM-Atlas] Richard Elvira, J. M. M. Montiel and Juan D. Tardós, **ORBSLAM-Atlas: a robust and accurate multi-map system**, *IROS 2019*. **[PDF](https://arxiv.org/pdf/1908.11585.pdf)**.
-
-[ORBSLAM-VI] Raúl Mur-Artal, and Juan D. Tardós, **Visual-inertial monocular SLAM with map reuse**, IEEE Robotics and Automation Letters, vol. 2 no. 2, pp. 796-803, 2017. **[PDF](https://arxiv.org/pdf/1610.05949.pdf)**. 
-
-[Stereo and RGB-D] Raúl Mur-Artal and Juan D. Tardós. **ORB-SLAM2: an Open-Source SLAM System for Monocular, Stereo and RGB-D Cameras**. *IEEE Transactions on Robotics,* vol. 33, no. 5, pp. 1255-1262, 2017. **[PDF](https://arxiv.org/pdf/1610.06475.pdf)**.
-
-[Monocular] Raúl Mur-Artal, José M. M. Montiel and Juan D. Tardós. **ORB-SLAM: A Versatile and Accurate Monocular SLAM System**. *IEEE Transactions on Robotics,* vol. 31, no. 5, pp. 1147-1163, 2015. (**2015 IEEE Transactions on Robotics Best Paper Award**). **[PDF](https://arxiv.org/pdf/1502.00956.pdf)**.
-
-[DBoW2 Place Recognition] Dorian Gálvez-López and Juan D. Tardós. **Bags of Binary Words for Fast Place Recognition in Image Sequences**. *IEEE Transactions on Robotics,* vol. 28, no. 5, pp. 1188-1197, 2012. **[PDF](http://doriangalvez.com/php/dl.php?dlp=GalvezTRO12.pdf)**
-
-# 1. License
-
-ORB-SLAM3 is released under [GPLv3 license](https://github.com/UZ-SLAMLab/ORB_SLAM3/LICENSE). For a list of all code/library dependencies (and associated licenses), please see [Dependencies.md](https://github.com/UZ-SLAMLab/ORB_SLAM3/blob/master/Dependencies.md).
-
-For a closed-source version of ORB-SLAM3 for commercial purposes, please contact the authors: orbslam (at) unizar (dot) es.
-
-If you use ORB-SLAM3 in an academic work, please cite:
-  
-    @article{ORBSLAM3_TRO,
-      title={{ORB-SLAM3}: An Accurate Open-Source Library for Visual, Visual-Inertial 
-               and Multi-Map {SLAM}},
-      author={Campos, Carlos AND Elvira, Richard AND G\´omez, Juan J. AND Montiel, 
-              Jos\'e M. M. AND Tard\'os, Juan D.},
-      journal={IEEE Transactions on Robotics}, 
-      volume={37},
-      number={6},
-      pages={1874-1890},
-      year={2021}
-     }
-
-# 2. Prerequisites
-We have tested the library in **Ubuntu 16.04** and **18.04**, but it should be easy to compile in other platforms. A powerful computer (e.g. i7) will ensure real-time performance and provide more stable and accurate results.
-
-## C++11 or C++0x Compiler
-We use the new thread and chrono functionalities of C++11.
-
-## Pangolin
-We use [Pangolin](https://github.com/stevenlovegrove/Pangolin) for visualization and user interface. Dowload and install instructions can be found at: https://github.com/stevenlovegrove/Pangolin.
-
-## OpenCV
-We use [OpenCV](http://opencv.org) to manipulate images and features. Dowload and install instructions can be found at: http://opencv.org. **Required at leat 3.0. Tested with OpenCV 3.2.0 and 4.4.0**.
-
-## Eigen3
-Required by g2o (see below). Download and install instructions can be found at: http://eigen.tuxfamily.org. **Required at least 3.1.0**.
-
-## DBoW2 and g2o (Included in Thirdparty folder)
-We use modified versions of the [DBoW2](https://github.com/dorian3d/DBoW2) library to perform place recognition and [g2o](https://github.com/RainerKuemmerle/g2o) library to perform non-linear optimizations. Both modified libraries (which are BSD) are included in the *Thirdparty* folder.
-
-## Python
-Required to calculate the alignment of the trajectory with the ground truth. **Required Numpy module**.
-
-* (win) http://www.python.org/downloads/windows
-* (deb) `sudo apt install libpython2.7-dev`
-* (mac) preinstalled with osx
-
-## ROS (optional)
-
-We provide some examples to process input of a monocular, monocular-inertial, stereo, stereo-inertial or RGB-D camera using ROS. Building these examples is optional. These have been tested with ROS Melodic under Ubuntu 18.04.
-
-# 3. Building ORB-SLAM3 library and examples
-
-Clone the repository:
+### 1.1 基础工具链（编译必备）
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake git pkg-config
 ```
+
+### 1.2 ORB-SLAM3 核心依赖（强烈建议一次装齐）
+```bash
+sudo apt install -y \
+  libeigen3-dev \
+  libopencv-dev \
+  python3 python3-dev python3-numpy
+```
+
+- `libopencv-dev`：Ubuntu 24.04 默认 OpenCV 4.6.0，优先用系统版更省事（避免 /usr/local 自编译 OpenCV 与 apt 冲突）。
+- `python3-numpy`：评估脚本/工具经常会用到（不是编译 ORB-SLAM3 必需，但很常用）。
+
+### 1.3 Viewer / Pangolin 相关依赖（OpenGL + X11）
+```bash
+sudo apt install -y \
+  libepoxy-dev libglew-dev \
+  libgl1-mesa-dev libegl1-mesa-dev \
+  libx11-dev libxi-dev libxrandr-dev libxxf86vm-dev
+```
+
+> 如果你在 Wayland 会话里经常遇到窗口问题，建议切换到 Xorg/X11 再试：
+> `echo $XDG_SESSION_TYPE` 应显示 `x11`
+
+### 1.4（可选）常用排障工具
+```bash
+sudo apt install -y \
+  htop gdb strace lsof \
+  mesa-utils
+```
+
+---
+
+## 2. 获取源码
+
+```bash
+mkdir -p ~/zzx/slam && cd ~/zzx/slam
 git clone https://github.com/UZ-SLAMLab/ORB_SLAM3.git ORB_SLAM3
-```
-
-We provide a script `build.sh` to build the *Thirdparty* libraries and *ORB-SLAM3*. Please make sure you have installed all required dependencies (see section 2). Execute:
-```
 cd ORB_SLAM3
-chmod +x build.sh
-./build.sh
 ```
 
-This will create **libORB_SLAM3.so**  at *lib* folder and the executables in *Examples* folder.
+---
 
-# 4. Running ORB-SLAM3 with your camera
+## 3. （可选但推荐）编译并安装 Pangolin
 
-Directory `Examples` contains several demo programs and calibration files to run ORB-SLAM3 in all sensor configurations with Intel Realsense cameras T265 and D435i. The steps needed to use your own camera are: 
+> 你这次的 Pangolin 安装在：
+> `/home/zzx/zzx/slam/ORB_SLAM3/Thirdparty/Pangolin/install`
 
-1. Calibrate your camera following `Calibration_Tutorial.pdf` and write your calibration file `your_camera.yaml`
+### 3.1 在 Thirdparty 里构建并安装（推荐与本工程保持一致）
 
-2. Modify one of the provided demos to suit your specific camera model, and build it
+```bash
+cd ~/zzx/slam/ORB_SLAM3/Thirdparty
+# 如果 Thirdparty 里已经有 Pangolin 目录就直接用；没有就 clone 一份
+# git clone https://github.com/stevenlovegrove/Pangolin.git
 
-3. Connect the camera to your computer using USB3 or the appropriate interface
-
-4. Run ORB-SLAM3. For example, for our D435i camera, we would execute:
-
-```
-./Examples/Stereo-Inertial/stereo_inertial_realsense_D435i Vocabulary/ORBvoc.txt ./Examples/Stereo-Inertial/RealSense_D435i.yaml
-```
-
-# 5. EuRoC Examples
-[EuRoC dataset](http://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets) was recorded with two pinhole cameras and an inertial sensor. We provide an example script to launch EuRoC sequences in all the sensor configurations.
-
-1. Download a sequence (ASL format) from http://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets
-
-2. Open the script "euroc_examples.sh" in the root of the project. Change **pathDatasetEuroc** variable to point to the directory where the dataset has been uncompressed. 
-
-3. Execute the following script to process all the sequences with all sensor configurations:
-```
-./euroc_examples
+cd Pangolin
+mkdir -p build && cd build
+cmake .. \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=../install
+make -j$(nproc)
+make install
 ```
 
-## Evaluation
-EuRoC provides ground truth for each sequence in the IMU body reference. As pure visual executions report trajectories centered in the left camera, we provide in the "evaluation" folder the transformation of the ground truth to the left camera reference. Visual-inertial trajectories use the ground truth from the dataset.
-
-Execute the following script to process sequences and compute the RMS ATE:
-```
-./euroc_eval_examples
+### 3.2（可选）运行时找不到 Pangolin 动态库怎么办？
+如果运行 ORB-SLAM3 时提示找不到 `libpango_*.so`，先试：
+```bash
+export LD_LIBRARY_PATH=~/zzx/slam/ORB_SLAM3/Thirdparty/Pangolin/install/lib:$LD_LIBRARY_PATH
 ```
 
-# 6. TUM-VI Examples
-[TUM-VI dataset](https://vision.in.tum.de/data/datasets/visual-inertial-dataset) was recorded with two fisheye cameras and an inertial sensor.
+---
 
-1. Download a sequence from https://vision.in.tum.de/data/datasets/visual-inertial-dataset and uncompress it.
+## 4. 构建 ORB-SLAM3
 
-2. Open the script "tum_vi_examples.sh" in the root of the project. Change **pathDatasetTUM_VI** variable to point to the directory where the dataset has been uncompressed. 
-
-3. Execute the following script to process all the sequences with all sensor configurations:
-```
-./tum_vi_examples
-```
-
-## Evaluation
-In TUM-VI ground truth is only available in the room where all sequences start and end. As a result the error measures the drift at the end of the sequence. 
-
-Execute the following script to process sequences and compute the RMS ATE:
-```
-./tum_vi_eval_examples
+### 4.1 正常编译（你这次走通的方式）
+```bash
+cd ~/zzx/slam/ORB_SLAM3
+mkdir -p build
+cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+make -j$(nproc)
 ```
 
-# 7. ROS Examples
+### 4.2 显式指定 Pangolin（你这次用到过）
+> 注意大小写：应是 **Pangolin_DIR**（不是 `pangolin_DIR`）
 
-### Building the nodes for mono, mono-inertial, stereo, stereo-inertial and RGB-D
-Tested with ROS Melodic and ubuntu 18.04.
+```bash
+cd ~/zzx/slam/ORB_SLAM3/build
+cmake .. \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DPangolin_DIR=/home/zzx/zzx/slam/ORB_SLAM3/Thirdparty/Pangolin/install/lib/cmake/Pangolin
+make -j$(nproc)
+```
 
-1. Add the path including *Examples/ROS/ORB_SLAM3* to the ROS_PACKAGE_PATH environment variable. Open .bashrc file:
-  ```
-  gedit ~/.bashrc
-  ```
-and add at the end the following line. Replace PATH by the folder where you cloned ORB_SLAM3:
+---
 
-  ```
-  export ROS_PACKAGE_PATH=${ROS_PACKAGE_PATH}:PATH/ORB_SLAM3/Examples/ROS
-  ```
-  
-2. Execute `build_ros.sh` script:
+## 5. 本项目已做过的关键改动记录
 
-  ```
-  chmod +x build_ros.sh
-  ./build_ros.sh
-  ```
-  
-### Running Monocular Node
-For a monocular input from topic `/camera/image_raw` run node ORB_SLAM3/Mono. You will need to provide the vocabulary file and a settings file. See the monocular examples above.
+### 5.1 C++ 标准从 C++11 调整为 C++14（Ubuntu 24.04 更稳）
+你执行过（快速替换）：
+```bash
+sed -i 's/++11/++14/g' CMakeLists.txt
+```
 
-  ```
-  rosrun ORB_SLAM3 Mono PATH_TO_VOCABULARY PATH_TO_SETTINGS_FILE
-  ```
+更稳妥（推荐写进 CMakeLists）：
+```cmake
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+```
 
-### Running Monocular-Inertial Node
-For a monocular input from topic `/camera/image_raw` and an inertial input from topic `/imu`, run node ORB_SLAM3/Mono_Inertial. Setting the optional third argument to true will apply CLAHE equalization to images (Mainly for TUM-VI dataset).
+现象：24.04 的 GCC 版本更高，第三方库/工程更容易对 C++ 标准有要求；你最终也看到过 “Using flag -std=c++14.”。
 
-  ```
-  rosrun ORB_SLAM3 Mono PATH_TO_VOCABULARY PATH_TO_SETTINGS_FILE [EQUALIZATION]	
-  ```
+### 5.2 CMake 变量名大小写：`Pangolin_DIR` 才可能生效
+你第一次用了：
+```bash
+-Dpangolin_DIR=...
+```
+CMake 会提示：
+- `pangolin_DIR` 未被工程使用（`Manually-specified variables were not used`）
 
-### Running Stereo Node
-For a stereo input from topic `/camera/left/image_raw` and `/camera/right/image_raw` run node ORB_SLAM3/Stereo. You will need to provide the vocabulary file and a settings file. For Pinhole camera model, if you **provide rectification matrices** (see Examples/Stereo/EuRoC.yaml example), the node will recitify the images online, **otherwise images must be pre-rectified**. For FishEye camera model, rectification is not required since system works with original images:
+改成：
+```bash
+-DPangolin_DIR=...
+```
+就不再报“未使用变量”的 warning 了。
 
-  ```
-  rosrun ORB_SLAM3 Stereo PATH_TO_VOCABULARY PATH_TO_SETTINGS_FILE ONLINE_RECTIFICATION
-  ```
+---
 
-### Running Stereo-Inertial Node
-For a stereo input from topics `/camera/left/image_raw` and `/camera/right/image_raw`, and an inertial input from topic `/imu`, run node ORB_SLAM3/Stereo_Inertial. You will need to provide the vocabulary file and a settings file, including rectification matrices if required in a similar way to Stereo case:
+## 6. Viewer（Pangolin 窗口）确认与排查
 
-  ```
-  rosrun ORB_SLAM3 Stereo_Inertial PATH_TO_VOCABULARY PATH_TO_SETTINGS_FILE ONLINE_RECTIFICATION [EQUALIZATION]	
-  ```
-  
-### Running RGB_D Node
-For an RGB-D input from topics `/camera/rgb/image_raw` and `/camera/depth_registered/image_raw`, run node ORB_SLAM3/RGBD. You will need to provide the vocabulary file and a settings file. See the RGB-D example above.
+### 6.1 快速确认二进制是否链接了 Pangolin（你用过）
+```bash
+ldd Examples/Monocular/mono_euroc | grep -i pango
+```
 
-  ```
-  rosrun ORB_SLAM3 RGBD PATH_TO_VOCABULARY PATH_TO_SETTINGS_FILE
-  ```
+你看到类似（说明确实链接了 Pangolin 的库）：
+- `libpango_display.so.0`
+- `libpango_opengl.so.0`
+- `libpango_core.so.0`
+- `libpango_vars.so.0`
 
-**Running ROS example:** Download a rosbag (e.g. V1_02_medium.bag) from the EuRoC dataset (http://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets). Open 3 tabs on the terminal and run the following command at each tab for a Stereo-Inertial configuration:
-  ```
-  roscore
-  ```
-  
-  ```
-  rosrun ORB_SLAM3 Stereo_Inertial Vocabulary/ORBvoc.txt Examples/Stereo-Inertial/EuRoC.yaml true
-  ```
-  
-  ```
-  rosbag play --pause V1_02_medium.bag /cam0/image_raw:=/camera/left/image_raw /cam1/image_raw:=/camera/right/image_raw /imu0:=/imu
-  ```
-  
-Once ORB-SLAM3 has loaded the vocabulary, press space in the rosbag tab.
+说明：Pangolin 的库名前缀是 `pango_`，容易和系统 pango（字体渲染库）混淆，但你可以通过 **路径** 判断是否指向你安装的 Pangolin（如 `Thirdparty/Pangolin/install/lib/...`）。
 
-**Remark:** For rosbags from TUM-VI dataset, some play issue may appear due to chunk size. One possible solution is to rebag them with the default chunk size, for example:
-  ```
-  rosrun rosbag fastrebag.py dataset-room1_512_16.bag dataset-room1_512_16_small_chunks.bag
-  ```
+### 6.2 “HelloPangolin 没有那个文件或目录”
+一般是你在错误的目录找可执行文件。HelloPangolin 通常在 **Pangolin 的 build 目录**下：
+```bash
+# 示例：按你实际 Pangolin 路径为准
+~/zzx/slam/ORB_SLAM3/Thirdparty/Pangolin/build/examples/HelloPangolin/HelloPangolin
+```
 
-# 8. Running time analysis
-A flag in `include\Config.h` activates time measurements. It is necessary to uncomment the line `#define REGISTER_TIMES` to obtain the time stats of one execution which is shown at the terminal and stored in a text file(`ExecTimeMean.txt`).
+### 6.3 “Pangolin X11: Failed to open X display” —— DISPLAY 不对/不通
+你现场验证过：
+```bash
+echo $DISPLAY            # :1
+echo $XDG_SESSION_TYPE   # x11
+```
 
-# 9. Calibration
-You can find a tutorial for visual-inertial calibration and a detailed description of the contents of valid configuration files at  `Calibration_Tutorial.pdf`
+- `DISPLAY=:0` 会失败
+- `DISPLAY=:1` 可弹窗（说明正确 DISPLAY 是 `:1`）
+
+所以运行 ORB-SLAM3 时也要对齐：
+```bash
+cd ~/zzx/slam/ORB_SLAM3
+export DISPLAY=:1
+./Examples/Monocular/mono_euroc Vocabulary/ORBvoc.txt /path/to/1.yaml /path/to/seq /path/to/times.txt
+```
+
+常见触发场景：
+- 多 X server（本地桌面不在 `:0`）
+- SSH/远程（没做 X11 转发）
+- Wayland 会话（建议切到 Xorg/X11 再试）
+
+### 6.4 “程序跑完了但没看到 viewer” —— 本次对话最像的原因清单
+当你看到输出直接 `Shutdown` 并保存轨迹，但没看到窗口，最常见是：
+
+1) **DISPLAY 没对齐（最常见）**  
+   HelloPangolin 只有 `DISPLAY=:1` 才能弹窗，那么 ORB-SLAM3 也必须 `export DISPLAY=:1`。
+
+2) **窗口跑到别的桌面/屏幕，体感像“没有窗口”**  
+   尤其是多显示器/多 workspace 的情况下。
+
+3) **Viewer 线程未启用（bUseViewer=false）**  
+   ORB-SLAM3 `System` 构造函数有 `bUseViewer` 参数；如果你的示例/自改 main 里传了 `false`，就不会起 viewer。
+
+4) **Conda/base 环境动态库干扰（你当时一直在 (base)）**  
+   有时 conda 会影响 `libstdc++` / OpenGL 相关库加载。建议对比一次系统环境：
+   ```bash
+   conda deactivate
+   export DISPLAY=:1
+   ./Examples/Monocular/mono_euroc ...
+   ```
+
+---
+
+## 7. 调试相关常见坑
+
+### 7.1 `strace -p <pid>`：`ptrace(PTRACE_SEIZE): Operation not permitted`
+你遇到过：对正在运行的进程 `strace -p` 被拒绝。  
+原因：Linux 的 Yama ptrace 限制（`kernel.yama.ptrace_scope`）。
+
+**方式 A：临时放开（重启后恢复）**
+```bash
+sudo sysctl kernel.yama.ptrace_scope=0
+# 或：
+echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+```
+
+**方式 B：永久放开（谨慎）**
+```bash
+echo "kernel.yama.ptrace_scope=0" | sudo tee /etc/sysctl.d/10-ptrace.conf
+sudo sysctl --system
+```
+
+---
+
+## 8. 附：常用检查命令
+
+### 8.1 查看 OpenCV 版本与来源
+```bash
+pkg-config --modversion opencv4
+ldconfig -p | grep -i opencv | head
+```
+
+### 8.2 检查 Pangolin 动态库是否可见
+```bash
+ldconfig -p | grep -i pango | head
+```
+如果你安装在自定义目录（非 /usr/lib 或 /usr/local/lib），用：
+```bash
+echo $LD_LIBRARY_PATH
+```
+
+### 8.3 检查会话类型与显示号
+```bash
+echo $XDG_SESSION_TYPE
+echo $DISPLAY
+```
+
+---
+
+## 9. 参考
+- ORB-SLAM3 官方仓库：https://github.com/UZ-SLAMLab/ORB_SLAM3
+- 你参考的 Ubuntu 24.04 部署项目：https://github.com/kyzira/ORB-SLAM3-Ubuntu-24.04
