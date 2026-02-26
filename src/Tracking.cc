@@ -1821,9 +1821,9 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
             cvtColor(mImGray,mImGray,cv::COLOR_BGRA2GRAY);
     }
 
-    // ArUco detection for visualization
-    DetectArucoInImage(mImGray);
-
+    // ArUco: clear per-frame (avoid stale); run detection only on KeyFrame creation to save time
+    mvArucoIds.clear();
+    mvArucoCorners.clear();
     if((fabs(mDepthMapFactor-1.0f)>1e-5) || imDepth.type()!=CV_32F)
         imDepth.convertTo(imDepth,CV_32F,mDepthMapFactor);
 
@@ -1877,8 +1877,9 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
             cvtColor(mImGray,mImGray,cv::COLOR_BGRA2GRAY);
     }
 
-    // ArUco detection for visualization
-    DetectArucoInImage(mImGray);
+    // ArUco: clear per-frame (avoid stale); run detection only on KeyFrame creation to save time
+    mvArucoIds.clear();
+    mvArucoCorners.clear();
 }
 
 
@@ -3666,10 +3667,18 @@ void Tracking::CreateNewKeyFrame()
 
 
     // --------------------------
-    // Record KeyFrames that see the configured ArUco marker (for post-run scale recovery)
-    // --------------------------
-    if(mbArucoEnable && !mvArucoIds.empty())
-    {
+// Record KeyFrames that see the configured ArUco marker (for post-run scale recovery)
+// --------------------------
+// NOTE: Detecting ArUco on every frame is very expensive on 4K pano.
+//       We only detect on KeyFrame creation; this does NOT affect tracking results because
+//       RegisterArucoKeyFrame() is only called for KeyFrames.
+if(mbArucoEnable)
+{
+    DetectArucoInImage(mImGray);
+}
+
+if(mbArucoEnable && !mvArucoIds.empty())
+{
         // mCurrentFrame.mImGray 必须是灰度图（你 detect aruco 用的就是它）
         mpSystem->RegisterArucoKeyFrame(pKF->mnId, pKF->mTimeStamp,
                                         pKF->mNameFile,
