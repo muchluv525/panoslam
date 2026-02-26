@@ -19,6 +19,8 @@
 
 #include "LoopClosing.h"
 
+#include "PerfProfiler.h"
+
 #include "Sim3Solver.h"
 #include "Converter.h"
 #include "Optimizer.h"
@@ -89,6 +91,8 @@ void LoopClosing::SetLocalMapper(LocalMapping *pLocalMapper)
 
 void LoopClosing::Run()
 {
+    PERF_SET_THREAD_NAME("LoopClosing");
+
     mbFinished =false;
 
     while(1)
@@ -100,6 +104,7 @@ void LoopClosing::Run()
 
         if(CheckNewKeyFrames())
         {
+            PERF_SCOPE(perf::Step::Loop_Total);
             if(mpLastCurrentKF)
             {
                 mpLastCurrentKF->mvpLoopCandKFs.clear();
@@ -109,8 +114,16 @@ void LoopClosing::Run()
             std::chrono::steady_clock::time_point time_StartPR = std::chrono::steady_clock::now();
 #endif
 
-            bool bFindedRegion = NewDetectCommonRegions();
+            bool bFindedRegion;
 
+
+            { PERF_SCOPE(perf::Step::Loop_Detect);
+
+
+                bFindedRegion = NewDetectCommonRegions();
+
+
+            }
 #ifdef REGISTER_TIMES
             std::chrono::steady_clock::time_point time_EndPR = std::chrono::steady_clock::now();
 
@@ -178,9 +191,17 @@ void LoopClosing::Run()
 #endif
                         // TODO UNCOMMENT
                         if (mpTracker->mSensor==System::IMU_MONOCULAR ||mpTracker->mSensor==System::IMU_STEREO || mpTracker->mSensor==System::IMU_RGBD)
-                            MergeLocal2();
+                            { PERF_SCOPE(perf::Step::Loop_Correct);
+
+                                MergeLocal2();
+
+                            }
                         else
-                            MergeLocal();
+                            { PERF_SCOPE(perf::Step::Loop_Correct);
+
+                                MergeLocal();
+
+                            }
 
 #ifdef REGISTER_TIMES
                         std::chrono::steady_clock::time_point time_EndMerge = std::chrono::steady_clock::now();
@@ -271,7 +292,11 @@ void LoopClosing::Run()
                         nLoop += 1;
 
 #endif
-                        CorrectLoop();
+                        { PERF_SCOPE(perf::Step::Loop_Correct);
+
+                            CorrectLoop();
+
+                        }
 #ifdef REGISTER_TIMES
                         std::chrono::steady_clock::time_point time_EndLoop = std::chrono::steady_clock::now();
 
@@ -302,6 +327,7 @@ void LoopClosing::Run()
             break;
         }
 
+        PERF_PRINT_1HZ();
         usleep(5000);
     }
 
@@ -2266,7 +2292,9 @@ void LoopClosing::ResetIfRequested()
 }
 
 void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoopKF)
-{  
+{
+    PERF_SCOPE(perf::Step::Loop_GlobalBA);
+  
     Verbose::PrintMess("Starting Global Bundle Adjustment", Verbose::VERBOSITY_NORMAL);
 
 #ifdef REGISTER_TIMES

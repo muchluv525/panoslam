@@ -18,6 +18,7 @@
 // git test
 
 #include "Optimizer.h"
+#include "CycleDebug.h"
 
 
 #include <complex>
@@ -1975,7 +1976,7 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
         return s / (double)edges.size();
     };
 
-    if(usePipeRadiusConstraint)
+    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
     {
         std::cout << "[PipeBA] edges=" << nPipeEdges
                   << " r_ref=" << pipeRref
@@ -1988,7 +1989,7 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
     optimizer.initializeOptimization();
     optimizer.optimize(10);
 
-    if(usePipeRadiusConstraint)
+    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
     {
         std::cout << "[PipeBA] mean|e|_post=" << MeanAbsPipeError(vpPipeEdges)
                   << std::endl;

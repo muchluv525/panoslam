@@ -24,6 +24,7 @@
 #include "Converter.h"
 #include "GeometricTools.h"
 #include "PipeOverlay.h"
+#include "CycleDebug.h"
 
 #include<mutex>
 #include<chrono>
@@ -990,7 +991,11 @@ void LocalMapping::Run()
                                     gate = passAxis && passR && passCov;
                                 }
 
+                                const bool cycle_dbg = ORB_SLAM3::cycle::DebugEnabled();
+
                                 // ---- 在这里加一行“总览日志”（不管过不过都打印一次） ----
+                                if(cycle_dbg)
+                                {
                                 std::cout << "[PipeGate] KF=" << mpCurrentKeyFrame->mnId
                                         << " secValid=" << (sec_pre.valid ? 1 : 0)
                                         << " refInit=" << (pst.initialized ? 1 : 0)
@@ -1003,6 +1008,7 @@ void LocalMapping::Run()
                                         << " passR=" << (passR?1:0)
                                         << " gate=" << (gate?1:0)
                                         << std::endl;
+                                }
 
 
                                 // Push pre-BA overlay (r_est only)
@@ -1021,11 +1027,14 @@ void LocalMapping::Run()
                                 {
                                     const float sigma = 0.02f * pst.r_ref;
 
+                                    if(cycle_dbg)
+                                    {
                                     std::cout << "[Pipe] enable constraint"
                                             << " KF=" << mpCurrentKeyFrame->mnId
                                             << " sigma=" << sigma
                                             << " pts=" << sec_pre.mps.size()
                                             << std::endl;
+                                    }
 
                                     ORB_SLAM3::SetPipeBAConstraint(sec_pre.circle_center_w, pipeAxisUnit, pst.r_ref, sec_pre.mps, sigma);
                                     bPipeConstraintEnabled = true;
@@ -1036,19 +1045,24 @@ void LocalMapping::Run()
                                 }
                                 else
                                 {
+                                    if(cycle_dbg)
+                                    {
                                     std::cout << "[Pipe] DISABLE constraint"
                                             << " KF=" << mpCurrentKeyFrame->mnId
                                             << " gate=" << (gate?1:0)
                                             << " mpsEmpty=" << (sec_pre.mps.empty()?1:0)
                                             << std::endl;
+                                    }
                                 }
 
+                                if(cycle_dbg)
+                                {
                                 // Minimal log (pre-BA)
                                 static std::ofstream ofsAxis;
                                 static bool axisFileInited = false;
                                 if(!axisFileInited)
                                 {
-                                    ofsAxis.open("pipe_axis_kf.csv", std::ios::out);
+                                    ofsAxis.open(ORB_SLAM3::cycle::PipeAxisKFCsvPath().c_str(), std::ios::out);
                                     ofsAxis << "kf_id,ax,ay,az,r_ref,r_pre,rmse_pre,n_pre,axis_cos,max_gap_deg,gate,ref_inited\n";
                                     axisFileInited = true;
                                 }
@@ -1058,6 +1072,7 @@ void LocalMapping::Run()
                                         << sec_pre.fit_rmse << "," << sec_pre.n << ","
                                         << axisCos << "," << maxGapDeg << ","
                                         << (gate ? 1 : 0) << "," << (pst.initialized ? 1 : 0) << "\n";
+                                }
 }
                         }
                         Optimizer::LocalBundleAdjustment(mpCurrentKeyFrame,&mbAbortBA, mpCurrentKeyFrame->GetMap(),num_FixedKF_BA,num_OptKF_BA,num_MPs_BA,num_edges_BA);

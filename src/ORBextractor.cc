@@ -58,6 +58,7 @@
 #include <opencv2/imgproc/imgproc.hpp>
 #include <vector>
 #include <iostream>
+#include <cmath>
 
 #include "ORBextractor.h"
 
@@ -67,6 +68,87 @@ using namespace std;
 
 namespace ORB_SLAM3
 {
+
+namespace {
+
+// Fast mask skipping for ORB extraction.
+// If a mask is provided (255 = valid, 0 = invalid), we cache a binary integral image
+// (valid pixels = 1) in thread-local storage so we can skip FAST extraction on cells
+// whose corresponding region is fully masked out.
+//
+// This DOES NOT change results with respect to the provided mask: it only avoids doing
+// work in regions that would be discarded anyway.
+
+thread_local const uchar* tl_mask_ptr = nullptr;
+thread_local int tl_mask_rows = 0;
+thread_local int tl_mask_cols = 0;
+thread_local cv::Mat tl_mask_integral; // CV_32S, size (rows+1, cols+1)
+
+inline int ClampInt(const int v, const int lo, const int hi)
+{
+    return (v < lo) ? lo : (v > hi) ? hi : v;
+}
+
+inline void ResetMaskCache()
+{
+    tl_mask_ptr = nullptr;
+    tl_mask_rows = 0;
+    tl_mask_cols = 0;
+    tl_mask_integral.release();
+}
+
+inline void PrepareMaskIntegral(const cv::Mat& mask)
+{
+    if(mask.empty())
+    {
+        ResetMaskCache();
+        return;
+    }
+
+    // Cache by underlying data pointer + size
+    if(mask.data == tl_mask_ptr && mask.rows == tl_mask_rows && mask.cols == tl_mask_cols && !tl_mask_integral.empty())
+        return;
+
+    cv::Mat mask8u;
+    if(mask.type() == CV_8UC1) mask8u = mask;
+    else mask.convertTo(mask8u, CV_8U);
+
+    // Convert to 0/1 "valid" mask
+    cv::Mat nz255, nz01;
+    cv::compare(mask8u, 0, nz255, cv::CMP_GT);          // 0/255
+    nz255.convertTo(nz01, CV_8U, 1.0/255.0, 0.0);       // 0/1
+
+    // Integral image for O(1) area sum queries
+    cv::integral(nz01, tl_mask_integral, CV_32S);
+
+    tl_mask_ptr = mask.data;
+    tl_mask_rows = mask.rows;
+    tl_mask_cols = mask.cols;
+}
+
+inline int RectSumIntegral(const cv::Mat& ii, int x0, int y0, int x1, int y1)
+{
+    if(ii.empty()) return 0;
+
+    // Integral image coords are in [0..cols], [0..rows] (note +1 size)
+    x0 = ClampInt(x0, 0, tl_mask_cols);
+    x1 = ClampInt(x1, 0, tl_mask_cols);
+    y0 = ClampInt(y0, 0, tl_mask_rows);
+    y1 = ClampInt(y1, 0, tl_mask_rows);
+
+    if(x1 <= x0 || y1 <= y0) return 0;
+
+    const int* p0 = ii.ptr<int>(y0);
+    const int* p1 = ii.ptr<int>(y1);
+    return p1[x1] - p1[x0] - p0[x1] + p0[x0];
+}
+
+inline bool RectHasAnyValid(const int x0, const int y0, const int x1, const int y1)
+{
+    return RectSumIntegral(tl_mask_integral, x0, y0, x1, y1) > 0;
+}
+
+} // namespace
 
     const int PATCH_SIZE = 31;
     const int HALF_PATCH_SIZE = 15;
@@ -802,6 +884,9 @@ namespace ORB_SLAM3
             const int wCell = ceil(width/nCols);
             const int hCell = ceil(height/nRows);
 
+            const bool useMaskIntegral = !tl_mask_integral.empty();
+            const float scaleToImg0 = mvScaleFactor[level];
+
             for(int i=0; i<nRows; i++)
             {
                 const float iniY =minBorderY+i*hCell;
@@ -821,12 +906,26 @@ namespace ORB_SLAM3
                     if(maxX>maxBorderX)
                         maxX = maxBorderX;
 
+                    const int iniXi = static_cast<int>(iniX);
+                    const int iniYi = static_cast<int>(iniY);
+                    const int maxXi = static_cast<int>(maxX);
+                    const int maxYi = static_cast<int>(maxY);
+
+                    if(useMaskIntegral)
+                    {
+                        const int x0 = cvFloor(iniXi * scaleToImg0);
+                        const int y0 = cvFloor(iniYi * scaleToImg0);
+                        const int x1 = cvCeil(maxXi * scaleToImg0);
+                        const int y1 = cvCeil(maxYi * scaleToImg0);
+                        if(!RectHasAnyValid(x0,y0,x1,y1))
+                            continue;
+                    }
+
                     vector<cv::KeyPoint> vKeysCell;
 
-                    FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                    FAST(mvImagePyramid[level].rowRange(iniYi,maxYi).colRange(iniXi,maxXi),
                          vKeysCell,iniThFAST,true);
-
-                    /*if(bRight && j <= 13){
+/*if(bRight && j <= 13){
                         FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
                              vKeysCell,10,true);
                     }
@@ -842,7 +941,7 @@ namespace ORB_SLAM3
 
                     if(vKeysCell.empty())
                     {
-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                        FAST(mvImagePyramid[level].rowRange(iniYi,maxYi).colRange(iniXi,maxXi),
                              vKeysCell,minThFAST,true);
                         /*if(bRight && j <= 13){
                             FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
@@ -1096,6 +1195,9 @@ namespace ORB_SLAM3
         // Get mask if provided
         Mat mask = _mask.getMat();
         bool useMask = !mask.empty();
+
+    // Prepare integral image cache for fast mask skipping in FAST cell extraction
+    PrepareMaskIntegral(mask);
 
         // Pre-compute the scale pyramid
         ComputePyramid(image);

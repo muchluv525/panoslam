@@ -21,6 +21,8 @@
 #include "Converter.h"
 #include "GeometricTools.h"
 
+#include "CycleDebug.h"
+
 #include "Thirdparty/DBoW2/DUtils/Random.h"
 
 #include<thread>
@@ -1518,7 +1520,7 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
     
     // Stella-vslam: min_num_valid_pts check
     if (N < min_num_triangulated) {
-        std::cout << "[PANO_INIT] Not enough matches: " << N << " < " << min_num_triangulated << std::endl;
+        CYCLE_DLOG("[PANO_INIT] Not enough matches: " << N << " < " << min_num_triangulated);
         return false;
     }
 
@@ -1529,7 +1531,7 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
     essential_solver.FindViaRansac(static_cast<unsigned int>(num_ransac_iters), /*recompute=*/false, /*min_set_size=*/5);
 
     if (!essential_solver.SolutionIsValid()) {
-        std::cout << "[PANO_INIT] 5pt RANSAC failed to find a valid E" << std::endl;
+        CYCLE_DLOG("[PANO_INIT] 5pt RANSAC failed to find a valid E");
         return false;
     }
 
@@ -1545,9 +1547,9 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
         }
     }
 
-    std::cout << "[PANO_INIT] RANSAC bestInliers=" << bestInliers << "/" << N << std::endl;
+    CYCLE_DLOG("[PANO_INIT] RANSAC bestInliers=" << bestInliers << "/" << N);
     if (bestInliers < min_num_triangulated) {
-        std::cout << "[PANO_INIT] Failed: bestInliers < min_num_triangulated" << std::endl;
+        CYCLE_DLOG("[PANO_INIT] Failed: bestInliers < min_num_triangulated");
         return false;
     }
 
@@ -1678,26 +1680,22 @@ bool ReconstructFromBearingsEquirect(const std::vector<Eigen::Vector3f> &bearing
         }
     }
     if (numSimilar > 1) {
-        std::cout << "[PANO_INIT] Failed: ambiguous hypothesis (" << numSimilar 
-                  << " candidates have good > 0.8*best=" << static_cast<int>(0.8f * bestGood) << ")" << std::endl;
+        CYCLE_DLOG("[PANO_INIT] Failed: ambiguous hypothesis (" << numSimilar << " candidates have good > 0.8*best=" << static_cast<int>(0.8f * bestGood) << ")");
         return false;
     }
 
     // Stella-vslam style final checks:
     // 1. bestGood >= min_num_triangulated
     // 2. bestParallax >= parallax_deg_thr
-    std::cout << "[PANO_INIT] Final: triangulated=" << bestGood 
-              << " parallax=" << bestParallax << "deg" << std::endl;
+    CYCLE_DLOG("[PANO_INIT] Final: triangulated=" << bestGood << " parallax=" << bestParallax << "deg");
               
     if (bestGood < min_num_triangulated) {
-        std::cout << "[PANO_INIT] Failed: triangulated < min_num_triangulated (" 
-                  << bestGood << " < " << min_num_triangulated << ")" << std::endl;
+        CYCLE_DLOG("[PANO_INIT] Failed: triangulated < min_num_triangulated (" << bestGood << " < " << min_num_triangulated << ")");
         return false;
     }
     
     if (bestParallax < parallax_deg_thr) {
-        std::cout << "[PANO_INIT] Failed: parallax < parallax_deg_thr ("
-                  << bestParallax << " < " << parallax_deg_thr << ")" << std::endl;
+        CYCLE_DLOG("[PANO_INIT] Failed: parallax < parallax_deg_thr (" << bestParallax << " < " << parallax_deg_thr << ")");
         return false;
     }
 

@@ -19,6 +19,8 @@
 
 #include "Tracking.h"
 
+#include "PerfProfiler.h"
+
 #include "ORBmatcher.h"
 #include "FrameDrawer.h"
 #include "Converter.h"
@@ -1850,6 +1852,15 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
 
 Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &timestamp, string filename)
 {
+    PERF_SET_THREAD_NAME("Tracking");
+#if PERF_ENABLE
+    static bool sPerfInit = false;
+    if(!sPerfInit) { ::perf::Profiler::Get().EnableCSV("/tmp/orbslam_perf.csv"); sPerfInit = true; }
+#endif
+    PERF_FRAME_BEGIN((uint64_t)(lastID + 1), timestamp);
+    PERF_SCOPE(perf::Step::FrameTotal);
+
+    { PERF_SCOPE(perf::Step::Preprocess);
     mImGray = im;
     if(mImGray.channels()==3)
     {
@@ -1868,8 +1879,12 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
 
     // ArUco detection for visualization
     DetectArucoInImage(mImGray);
+}
 
-    if (mSensor == System::MONOCULAR)
+
+
+    { PERF_SCOPE(perf::Step::ORBExtract);
+if (mSensor == System::MONOCULAR)
     {
         if(mState==NOT_INITIALIZED || mState==NO_IMAGES_YET ||(lastID - initID) < mMaxFrames)
             mCurrentFrame = Frame(mImGray,timestamp,mpIniORBextractor,mpORBVocabulary,mpCamera,mDistCoef,mbf,mThDepth);
@@ -1886,7 +1901,9 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
             mCurrentFrame = Frame(mImGray,timestamp,mpORBextractorLeft,mpORBVocabulary,mpCamera,mDistCoef,mbf,mThDepth,&mLastFrame,*mpImuCalib);
     }
 
-    if (mState==NO_IMAGES_YET)
+    }
+
+if (mState==NO_IMAGES_YET)
         t0=timestamp;
 
     mCurrentFrame.mNameFile = filename;
@@ -1898,6 +1915,9 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
 
     lastID = mCurrentFrame.mnId;
     Track();
+
+    PERF_FRAME_END_CSV();
+    PERF_PRINT_1HZ();
 
     return mCurrentFrame.GetPose();
 }
@@ -2738,6 +2758,8 @@ void Tracking::StereoInitialization()
 
 void Tracking::MonocularInitialization()
 {
+    PERF_SCOPE(perf::Step::InitOrReloc);
+
 
     if(!mbReadyToInitializate)
     {
@@ -3010,14 +3032,16 @@ void Tracking::CheckReplacedInLastFrame()
 bool Tracking::TrackReferenceKeyFrame()
 {
     // Compute Bag of Words vector
-    mCurrentFrame.ComputeBoW();
-
-    // We perform first an ORB matching with the reference keyframe
-    // If enough matches are found we setup a PnP solver
-    ORBmatcher matcher(0.7,true);
     vector<MapPoint*> vpMapPointMatches;
+    int nmatches = 0;
+    { PERF_SCOPE(perf::Step::Match);
+        mCurrentFrame.ComputeBoW();
 
-    int nmatches = matcher.SearchByBoW(mpReferenceKF,mCurrentFrame,vpMapPointMatches);
+        // We perform first an ORB matching with the reference keyframe
+        // If enough matches are found we setup a PnP solver
+        ORBmatcher matcher(0.7,true);
+        nmatches = matcher.SearchByBoW(mpReferenceKF,mCurrentFrame,vpMapPointMatches);
+    }
 
     if(nmatches<15)
     {
@@ -3032,7 +3056,9 @@ bool Tracking::TrackReferenceKeyFrame()
 
 
     // cout << " TrackReferenceKeyFrame mLastFrame.mTcw:  " << mLastFrame.mTcw << endl;
-    Optimizer::PoseOptimization(&mCurrentFrame);
+    { PERF_SCOPE(perf::Step::PoseOptimize);
+        Optimizer::PoseOptimization(&mCurrentFrame);
+    }
 
     // Discard outliers
     int nmatchesMap = 0;
@@ -3077,7 +3103,10 @@ bool Tracking::TrackByRobustMatching()
     ORBmatcher matcher(0.8, true);
     vector<MapPoint*> vpMapPointMatches;
     
-    int nmatches = matcher.SearchByRobust(mpReferenceKF, mCurrentFrame, vpMapPointMatches);
+    int nmatches;
+    { PERF_SCOPE(perf::Step::Match);
+        nmatches = matcher.SearchByRobust(mpReferenceKF, mCurrentFrame, vpMapPointMatches);
+    }
     
     if(nmatches < 15)
     {
@@ -3091,7 +3120,9 @@ bool Tracking::TrackByRobustMatching()
     mCurrentFrame.SetPose(mLastFrame.GetPose());
     
     // Pose optimization
-    Optimizer::PoseOptimization(&mCurrentFrame);
+    { PERF_SCOPE(perf::Step::PoseOptimize);
+        Optimizer::PoseOptimization(&mCurrentFrame);
+    }
     
     // Discard outliers
     int nmatchesMap = 0;
@@ -3220,7 +3251,9 @@ bool Tracking::TrackWithMotionModel()
     else
         th=15;
 
-    int nmatches = matcher.SearchByProjection(mCurrentFrame,mLastFrame,th,mSensor==System::MONOCULAR || mSensor==System::IMU_MONOCULAR);
+    int nmatches;
+    { PERF_SCOPE(perf::Step::Match);
+        nmatches = matcher.SearchByProjection(mCurrentFrame,mLastFrame,th,mSensor==System::MONOCULAR || mSensor==System::IMU_MONOCULAR);
 
     // If few matches, uses a wider window search
     if(nmatches<20)
@@ -3231,6 +3264,7 @@ bool Tracking::TrackWithMotionModel()
         nmatches = matcher.SearchByProjection(mCurrentFrame,mLastFrame,2*th,mSensor==System::MONOCULAR || mSensor==System::IMU_MONOCULAR);
         Verbose::PrintMess("Matches with wider search: " + to_string(nmatches), Verbose::VERBOSITY_NORMAL);
 
+    }
     }
 
     if(nmatches<20)
@@ -3243,7 +3277,9 @@ bool Tracking::TrackWithMotionModel()
     }
 
     // Optimize frame pose with all matches
-    Optimizer::PoseOptimization(&mCurrentFrame);
+    { PERF_SCOPE(perf::Step::PoseOptimize);
+        Optimizer::PoseOptimization(&mCurrentFrame);
+    }
 
     // Discard outliers
     int nmatchesMap = 0;
@@ -3289,8 +3325,10 @@ bool Tracking::TrackLocalMap()
     // We retrieve the local map and try to find matches to points in the local map.
     mTrackedFr++;
 
-    UpdateLocalMap();
-    SearchLocalPoints();
+    { PERF_SCOPE(perf::Step::Match);
+        UpdateLocalMap();
+        SearchLocalPoints();
+    }
 
     const bool isPano = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
 
@@ -3318,7 +3356,11 @@ bool Tracking::TrackLocalMap()
     if(!mpAtlas->isImuInitialized())
     {
         // Both pinhole and equirectangular now have proper optimization edges
-        Optimizer::PoseOptimization(&mCurrentFrame);
+        { PERF_SCOPE(perf::Step::PoseOptimize);
+
+            Optimizer::PoseOptimization(&mCurrentFrame);
+
+        }
     }
     else
     {
@@ -3326,19 +3368,31 @@ bool Tracking::TrackLocalMap()
         if(mCurrentFrame.mnId<=mnLastRelocFrameId+mnFramesToResetIMU)
         {
             Verbose::PrintMess("TLM: PoseOptimization ", Verbose::VERBOSITY_DEBUG);
-            Optimizer::PoseOptimization(&mCurrentFrame);
+            { PERF_SCOPE(perf::Step::PoseOptimize);
+
+                Optimizer::PoseOptimization(&mCurrentFrame);
+
+            }
         }
         else
         {
             if(!mbMapUpdated)
             {
                 Verbose::PrintMess("TLM: PoseInertialOptimizationLastFrame ", Verbose::VERBOSITY_DEBUG);
-                inliers = Optimizer::PoseInertialOptimizationLastFrame(&mCurrentFrame);
+                { PERF_SCOPE(perf::Step::PoseOptimize);
+
+                    inliers = Optimizer::PoseInertialOptimizationLastFrame(&mCurrentFrame);
+
+                }
             }
             else
             {
                 Verbose::PrintMess("TLM: PoseInertialOptimizationLastKeyFrame ", Verbose::VERBOSITY_DEBUG);
-                inliers = Optimizer::PoseInertialOptimizationLastKeyFrame(&mCurrentFrame);
+                { PERF_SCOPE(perf::Step::PoseOptimize);
+
+                    inliers = Optimizer::PoseInertialOptimizationLastKeyFrame(&mCurrentFrame);
+
+                }
             }
         }
     }
@@ -3439,6 +3493,8 @@ bool Tracking::TrackLocalMap()
 
 bool Tracking::NeedNewKeyFrame()
 {
+    PERF_SCOPE(perf::Step::DecideKeyFrame);
+
     if((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) && !mpAtlas->GetCurrentMap()->isImuInitialized())
     {
         if (mSensor == System::IMU_MONOCULAR && (mCurrentFrame.mTimeStamp-mpLastKeyFrame->mTimeStamp)>=0.25)
@@ -3591,6 +3647,8 @@ bool Tracking::NeedNewKeyFrame()
 
 void Tracking::CreateNewKeyFrame()
 {
+    PERF_SCOPE(perf::Step::CreateKeyFrame);
+
     if(mpLocalMapper->IsInitializing() && !mpAtlas->isImuInitialized())
         return;
 
@@ -4006,6 +4064,8 @@ void Tracking::UpdateLocalKeyFrames()
 
 bool Tracking::Relocalization()
 {
+    PERF_SCOPE(perf::Step::InitOrReloc);
+
     Verbose::PrintMess("Starting relocalization", Verbose::VERBOSITY_NORMAL);
     // Compute Bag of Words Vector
     mCurrentFrame.ComputeBoW();

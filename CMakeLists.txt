@@ -115,6 +115,8 @@ include/TwoViewReconstruction.h
 include/Essential5ptBearings.h
 include/SerializationUtils.h
 include/Config.h
+include/PerfProfiler.h
+include/CycleDebug.h
 include/Settings.h)
 
 add_subdirectory(Thirdparty/g2o)

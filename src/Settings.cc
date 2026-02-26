@@ -17,6 +17,7 @@
 */
 
 #include "Settings.h"
+#include "CycleDebug.h"
 
 #include "CameraModels/Pinhole.h"
 #include "CameraModels/KannalaBrandt8.h"
@@ -596,6 +597,25 @@ namespace ORB_SLAM3 {
                 std::cout << "Loaded " << maskRects_.size() << " mask rectangles" << std::endl;
             }
         }
+
+        // --------------------
+        // Cycle.debug: unified debug switch for PipeGate/PipeBA logs and pipe_axis_kf.csv
+        // --------------------
+        {
+            bool dbg = false;
+            cv::FileNode n = fSettings["Cycle.debug"];
+            if(!n.empty()) {
+                if(n.isInt()) dbg = (n.operator int()) != 0;
+                else if(n.isReal()) dbg = std::abs(n.real()) > 0.0;
+            }
+            ORB_SLAM3::cycle::SetDebug(dbg);
+
+            cv::FileNode p = fSettings["Cycle.pipe_axis_kf_csv"];
+            if(!p.empty() && p.isString()) {
+                ORB_SLAM3::cycle::SetPipeAxisKFCsvPath(p.string());
+            }
+        }
+
     }
 
     void Settings::precomputeRectificationMaps() {
