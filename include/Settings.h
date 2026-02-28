@@ -80,7 +80,7 @@ namespace ORB_SLAM3 {
         float ArucoWidth() const { return arucoWidth_; }
         const std::string& ArucoID() const { return arucoID_; }
         bool needToUndistort() {return bNeedToUndistort_;}
-
+        float imageScale() const { return imageScale_; }
         cv::Size newImSize() {return newImSize_;}
         float fps() {return fps_;}
         bool rgb() {return bRGB_;}
@@ -153,7 +153,7 @@ namespace ORB_SLAM3 {
         bool arucoEnable_ = false;
         float arucoWidth_ = 0.0f;
         std::string arucoID_;
-
+        float imageScale_;
         void readCamera1(cv::FileStorage& fSettings);
         void readCamera2(cv::FileStorage& fSettings);
         void readImageInfo(cv::FileStorage& fSettings);

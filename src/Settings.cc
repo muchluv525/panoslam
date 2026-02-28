@@ -30,6 +30,7 @@
 #include <opencv2/core/eigen.hpp>
 
 #include <iostream>
+#include <algorithm>
 // For std::abs used in readParameter<bool>
 #include <cmath>
 
@@ -51,15 +52,21 @@ namespace ORB_SLAM3 {
                 return 0.0f;
             }
         }
-        else if(!node.isReal()){
+        // OpenCV FileStorage stores numeric scalars either as int or real.
+        else if(node.isReal()){
+            found = true;
+            return static_cast<float>(node.real());
+        }
+        else if(node.isInt()){
+            found = true;
+            return static_cast<float>(node.operator int());
+        }
+        else{
             std::cerr << name << " parameter must be a real number, aborting..." << std::endl;
             exit(-1);
         }
-        else{
-            found = true;
-            return node.real();
-        }
     }
+
 
     template<>
     int Settings::readParameter<int>(cv::FileStorage& fSettings, const std::string& name, bool& found, const bool required){
@@ -160,7 +167,7 @@ namespace ORB_SLAM3 {
     }
 
     Settings::Settings(const std::string &configFile, const int& sensor) :
-    bNeedToUndistort_(false), bNeedToRectify_(false), bNeedToResize1_(false), bNeedToResize2_(false) {
+    bNeedToUndistort_(false), bNeedToRectify_(false), bNeedToResize1_(false), bNeedToResize2_(false), imageScale_(1.0f) {
         sensor_ = sensor;
 
         //Open settings file
@@ -491,6 +498,74 @@ namespace ORB_SLAM3 {
             }
         }
 
+
+        // Optional: global image scale (legacy-compatible with Tracking::ParseCamParamFile)
+        // The actual image resizing is done by the example/front-end (using System::GetImageScale()).
+        // Here we only (1) store the scale and (2) scale the camera model parameters so they match the scaled images.
+        imageScale_ = 1.0f;
+        float imgScale = readParameter<float>(fSettings,"Camera.imageScale",found,false);
+        if(!found){
+            imgScale = readParameter<float>(fSettings,"camera.imageScale",found,false);
+        }
+        if(found){
+            if(imgScale <= 0.0f){
+                std::cerr << "Camera.imageScale must be > 0, aborting..." << std::endl;
+                exit(-1);
+            }
+            imageScale_ = imgScale;
+        }
+
+        if(imageScale_ != 1.0f){
+            // Mark that the front-end may resize images (used for informational prints).
+            bNeedToResize1_ = true;
+
+            // For non-rectified flows (MONO / already-rectified), scale intrinsics so K matches the scaled images.
+            // Note: If you enable rectification (bNeedToRectify_), the scaling should be applied after rectification.
+            if(!bNeedToRectify_){
+                // Update bookkeeping size to the scaled image size (what Tracking will actually see).
+                newImSize_.width  = std::max(1, (int)std::lround((double)newImSize_.width  * (double)imageScale_));
+                newImSize_.height = std::max(1, (int)std::lround((double)newImSize_.height * (double)imageScale_));
+
+                if(cameraType_ == EquirectangularCam){
+                    // equirect: parameters [width,height]
+                    calibration1_->setParameter(calibration1_->getParameter(0) * imageScale_, 0);
+                    calibration1_->setParameter(calibration1_->getParameter(1) * imageScale_, 1);
+                }
+                else{
+                    // pinhole / fisheye: parameters [fx,fy,cx,cy,...]
+                    calibration1_->setParameter(calibration1_->getParameter(0) * imageScale_, 0);
+                    calibration1_->setParameter(calibration1_->getParameter(1) * imageScale_, 1);
+                    calibration1_->setParameter(calibration1_->getParameter(2) * imageScale_, 2);
+                    calibration1_->setParameter(calibration1_->getParameter(3) * imageScale_, 3);
+
+                    if((sensor_ == System::STEREO || sensor_ == System::IMU_STEREO) && cameraType_ != Rectified){
+                        calibration2_->setParameter(calibration2_->getParameter(0) * imageScale_, 0);
+                        calibration2_->setParameter(calibration2_->getParameter(1) * imageScale_, 1);
+                        calibration2_->setParameter(calibration2_->getParameter(2) * imageScale_, 2);
+                        calibration2_->setParameter(calibration2_->getParameter(3) * imageScale_, 3);
+
+                        if(cameraType_ == KannalaBrandt){
+                            static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[0] = (int)std::lround((double)static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[0] * (double)imageScale_);
+                            static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[1] = (int)std::lround((double)static_cast<KannalaBrandt8*>(calibration1_)->mvLappingArea[1] * (double)imageScale_);
+
+                            static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[0] = (int)std::lround((double)static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[0] * (double)imageScale_);
+                            static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[1] = (int)std::lround((double)static_cast<KannalaBrandt8*>(calibration2_)->mvLappingArea[1] * (double)imageScale_);
+                        }
+                    }
+                }
+
+                // Stereo bf depends on fx
+                if(sensor_ == System::STEREO || sensor_ == System::IMU_STEREO){
+                    bf_ = b_ * calibration1_->getParameter(0);
+                }
+            }
+            else{
+                std::cerr << "[WARN] Camera.imageScale is set, but rectification is enabled (bNeedToRectify_=true). "
+                             "Current Tracking(newParameterLoader) path does not apply rectification maps, and imageScale "
+                             "is only handled for non-rectified flows here." << std::endl;
+            }
+        }
+
         fps_ = readParameter<int>(fSettings,"Camera.fps",found);
         bRGB_ = (bool) readParameter<int>(fSettings,"Camera.RGB",found);
     }
@@ -717,6 +792,7 @@ namespace ORB_SLAM3 {
 
         output << "\t-Original image size: [ " << settings.originalImSize_.width << " , " << settings.originalImSize_.height << " ]" << endl;
         output << "\t-Current image size: [ " << settings.newImSize_.width << " , " << settings.newImSize_.height << " ]" << endl;
+        output << "\t-Image scale: " << settings.imageScale_ << endl;
 
         if(settings.bNeedToRectify_){
             output << "\t-Camera 1 parameters after rectification: [ ";

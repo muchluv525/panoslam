@@ -618,11 +618,12 @@ void Tracking::newParameterLoader(Settings *settings) {
     }
     else{
         mDistCoef = cv::Mat::zeros(4,1,CV_32F);
-    mImageScale = 1.f; // default
     }
 
-    //TODO: missing image scaling and rectification
-    mImageScale = 1.0f;
+    // Camera.imageScale (Settings mode; legacy-compatible).
+    // The example/front-end should resize the input image using System::GetImageScale().
+    mImageScale = settings->imageScale();
+    if(mImageScale <= 0.f) mImageScale = 1.f;
 
     mK = cv::Mat::eye(3,3,CV_32F);
     mK.at<float>(0,0) = mpCamera->getParameter(0);
