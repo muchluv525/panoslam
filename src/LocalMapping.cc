@@ -29,6 +29,9 @@
 #include<mutex>
 #include<chrono>
 #include <fstream>
+#include <cstdlib>
+#include <string>
+#include <cctype>
 
 // Pipe / tunnel scale stabilization (monocular, experimental)
 #include <unordered_set>
@@ -52,6 +55,25 @@ namespace
 // Pipe / tunnel helpers (experimental)
 // --------------------
 static constexpr int kPipeDebugLogs = 1;
+
+inline bool IsPipeRadiusBAEnabledByEnv()
+{
+    const char* v = std::getenv("ORB_PIPE_BA");
+
+    // Default OFF. This avoids silently using pipe radius constraint
+    // when comparing pure pano VIO against pipe-constrained results.
+    if(!v)
+        return false;
+
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c)
+                   {
+                       return static_cast<char>(std::tolower(c));
+                   });
+
+    return s == "1" || s == "true" || s == "on" || s == "yes";
+}
 
 // Axis fitting: number of covisibility KFs used for PCA.
 static constexpr int   kPipeAxisKFCount = 15;
@@ -854,8 +876,252 @@ void LocalMapping::Run()
                             }
                         }
 
+                                                // --------------------
+                        // Pipe / tunnel radius constraint for BA (monocular only, inertial/non-inertial)
+                        // Pre-BA: fit cross-section circle -> r_est (UI only).
+                        // Post-BA: refit at the SAME slice plane -> r_ba (used for drawing).
+                        // Before enabling constraint we gate the pre-BA fit by:
+                        //   1) axis similarity to last accepted axis (cos>=0.90)
+                        //   2) radius within [0.9, 1.1]*r_ref
+                        //   3) angular coverage: max gap <= 315 deg (covered arc > 45 deg)
+                        // --------------------
+                        bool bPipeConstraintEnabled = false;
+                        bool bPipeHasContext = false;
+                        PipeOverlayState pipeOst;
+                        Eigen::Vector3f pipeSliceRefPre = Eigen::Vector3f::Zero();
+                        std::vector<KeyFrame*> pipeLocalKFs;
+                        Eigen::Vector3f pipeAxisUnit = Eigen::Vector3f::Zero();
+
+                        if(mbMonocular && mbInertial && IsPipeRadiusBAEnabledByEnv())
+                        {
+                            Map* pMapPipe = mpCurrentKeyFrame->GetMap();
+                            PipeScaleState &pst = GetPipeState(pMapPipe);
+
+                            // Local KFs: current + top covisible
+                            pipeLocalKFs.reserve(kPipeAxisKFCount+1);
+                            pipeLocalKFs.push_back(mpCurrentKeyFrame);
+                            const std::vector<KeyFrame*> cov = mpCurrentKeyFrame->GetVectorCovisibleKeyFrames();
+                            for(size_t i=0; i<cov.size() && int(pipeLocalKFs.size())<kPipeAxisKFCount+1; ++i)
+                                pipeLocalKFs.push_back(cov[i]);
+
+                            // Fit axis direction
+                            if(FitAxisFromLocalMapPointsCylinderDir(pipeLocalKFs, pipeAxisUnit) || FitAxisFromKeyFrameCentersPCA(pipeLocalKFs, pipeAxisUnit))
+                            {
+                                pipeSliceRefPre = mpCurrentKeyFrame->GetCameraCenter();
+                                PipeSection sec_pre = EstimateSectionCircleAtSlice(pipeSliceRefPre, pipeLocalKFs, pipeAxisUnit);
+
+                                // Prepare overlay (pre-BA)
+                                PipeOverlayState ost;
+                                ost.kf_id = mpCurrentKeyFrame->mnId;
+                                ost.a_unit = pipeAxisUnit;
+                                ost.slice_ref = pipeSliceRefPre;
+                                ost.u = sec_pre.u;
+                                ost.v = sec_pre.v;
+                                ost.circle_center = sec_pre.circle_center_w;
+                                ost.r_ref = pst.r_ref;
+                                ost.r_est = sec_pre.r_est;
+                                ost.r_ba = 0.f;
+                                ost.circle_center_ba = Eigen::Vector3f::Zero();
+                                ost.s_applied = 1.f;
+                                ost.slice_points = sec_pre.n;
+                                ost.fit_rmse = sec_pre.fit_rmse;
+                                ost.slice_points_ba = 0;
+                                ost.fit_rmse_ba = 0.f;
+
+                                // Initialize reference radius (require consecutive stable fits)
+                                if(sec_pre.valid && !pst.initialized)
+                                {
+                                    if(sec_pre.n >= kPipeMinSectionPtsInit && std::isfinite(sec_pre.r_est) && sec_pre.r_est > 1e-6f)
+                                    {
+                                        bool ok = true;
+                                        if(pst.init_count > 0)
+                                        {
+                                            const float rprev = pst.init_r_prev;
+                                            if(rprev > 1e-6f)
+                                            {
+                                                const float rel = std::fabs(sec_pre.r_est - rprev) / rprev;
+                                                if(rel > kPipeInitRadiusRelTol) ok = false;
+                                            }
+                                            else ok = false;
+
+                                            const float c = std::fabs(pipeAxisUnit.dot(pst.init_axis_prev));
+                                            if(c < kPipeInitAxisCosTol) ok = false;
+                                        }
+
+                                        if(ok) pst.init_count++;
+                                        else pst.init_count = 1;
+
+                                        pst.init_r_prev = sec_pre.r_est;
+                                        pst.init_axis_prev = pipeAxisUnit;
+
+                                        if(kPipeDebugLogs)
+                                            std::cout << "[PipeScale] init-cand: KF=" << mpCurrentKeyFrame->mnId
+                                                      << " r=" << sec_pre.r_est
+                                                      << " pts=" << sec_pre.n
+                                                      << " rmse=" << sec_pre.fit_rmse
+                                                      << " streak=" << pst.init_count
+                                                      << std::endl;
+
+                                        if(pst.init_count >= kPipeInitConsecutive)
+                                        {
+                                            pst.initialized = true;
+                                            pst.r_ref = sec_pre.r_est;
+                                            pst.r_last_good = sec_pre.r_est;
+                                            pst.has_last_good_axis = true;
+                                            pst.last_good_axis = pipeAxisUnit;
+                                            pst.init_count = 0;
+
+                                            if(kPipeDebugLogs)
+                                                std::cout << "[PipeScale] init: KF=" << mpCurrentKeyFrame->mnId
+                                                          << " r_ref=" << pst.r_ref
+                                                          << " pts=" << sec_pre.n
+                                                          << " rmse=" << sec_pre.fit_rmse
+                                                          << std::endl;
+                                        }
+                                    }
+                                }
+
+                                // Gate for enabling constraint
+                                // Gate for enabling constraint
+                                float axisCos = 0.f;
+                                float maxGapDeg = 360.f;
+                                bool gate = false;
+
+                                // 这三个原来在 if 里面是 const bool，现在提到外面，方便日志输出
+                                bool passAxis = false;
+                                bool passR = false;
+                                bool passCov = false;
+                                // GatE条件参数
+                                if(sec_pre.valid && pst.initialized)
+                                {
+                                    const Eigen::Vector3f a_ref = (pst.has_last_good_axis ? pst.last_good_axis : pipeAxisUnit);
+                                    axisCos = std::fabs(pipeAxisUnit.dot(a_ref));
+                                    passAxis = (axisCos >= 0.50f);
+
+                                    passR = (sec_pre.r_est >= 0.90f*pst.r_ref) && (sec_pre.r_est <= 1.10f*pst.r_ref);
+
+                                    maxGapDeg = ComputeMaxGapDegFromMps(sec_pre.mps, sec_pre.circle_center_w, pipeAxisUnit, sec_pre.u, sec_pre.v);
+                                    passCov = (maxGapDeg <= 180.0f);
+
+                                    gate = passAxis && passR && passCov;
+                                }
+
+                                const bool cycle_dbg = ORB_SLAM3::cycle::DebugEnabled();
+
+                                // ---- 在这里加一行“总览日志”（不管过不过都打印一次） ----
+                                if(cycle_dbg)
+                                {
+                                std::cout << "[PipeGate] KF=" << mpCurrentKeyFrame->mnId
+                                        << " secValid=" << (sec_pre.valid ? 1 : 0)
+                                        << " refInit=" << (pst.initialized ? 1 : 0)
+                                        << " n_pre=" << sec_pre.n
+                                        << " rmse=" << sec_pre.fit_rmse
+                                        << " r_ref=" << pst.r_ref
+                                        << " r_pre=" << sec_pre.r_est
+                                        << " axisCos=" << axisCos << " passAxis=" << (passAxis?1:0)
+                                        << " maxGapDeg=" << maxGapDeg << " passCov=" << (passCov?1:0)
+                                        << " passR=" << (passR?1:0)
+                                        << " gate=" << (gate?1:0)
+                                        << std::endl;
+                                }
+
+
+                                // Push pre-BA overlay (r_est only)
+                                if(sec_pre.valid)
+                                {
+                                    PipeOverlayBuffer::Instance().Set(ost);
+                                    pipeOst = ost;
+                                    bPipeHasContext = true;
+                                }
+                                else
+                                {
+                                    PipeOverlayBuffer::Instance().Invalidate();
+                                }
+
+                                if(gate && !sec_pre.mps.empty())
+                                {
+                                    const float sigma = 0.02f * pst.r_ref;
+
+                                    if(cycle_dbg)
+                                    {
+                                    std::cout << "[Pipe] enable constraint"
+                                            << " KF=" << mpCurrentKeyFrame->mnId
+                                            << " sigma=" << sigma
+                                            << " pts=" << sec_pre.mps.size()
+                                            << std::endl;
+                                    }
+
+                                    ORB_SLAM3::SetPipeBAConstraint(sec_pre.circle_center_w, pipeAxisUnit, pst.r_ref, sec_pre.mps, sigma);
+                                    bPipeConstraintEnabled = true;
+
+                                    pst.has_last_good_axis = true;
+                                    pst.last_good_axis = pipeAxisUnit;
+                                    pst.r_last_good = sec_pre.r_est;
+                                }
+                                else
+                                {
+                                    if(cycle_dbg)
+                                    {
+                                    std::cout << "[Pipe] DISABLE constraint"
+                                            << " KF=" << mpCurrentKeyFrame->mnId
+                                            << " gate=" << (gate?1:0)
+                                            << " mpsEmpty=" << (sec_pre.mps.empty()?1:0)
+                                            << std::endl;
+                                    }
+                                }
+
+                                if(cycle_dbg)
+                                {
+                                // Minimal log (pre-BA)
+                                static std::ofstream ofsAxis;
+                                static bool axisFileInited = false;
+                                if(!axisFileInited)
+                                {
+                                    ofsAxis.open(ORB_SLAM3::cycle::PipeAxisKFCsvPath().c_str(), std::ios::out);
+                                    ofsAxis << "kf_id,ax,ay,az,r_ref,r_pre,rmse_pre,n_pre,axis_cos,max_gap_deg,gate,ref_inited\n";
+                                    axisFileInited = true;
+                                }
+                                ofsAxis << mpCurrentKeyFrame->mnId << ","
+                                        << pipeAxisUnit.x() << "," << pipeAxisUnit.y() << "," << pipeAxisUnit.z() << ","
+                                        << pst.r_ref << "," << sec_pre.r_est << ","
+                                        << sec_pre.fit_rmse << "," << sec_pre.n << ","
+                                        << axisCos << "," << maxGapDeg << ","
+                                        << (gate ? 1 : 0) << "," << (pst.initialized ? 1 : 0) << "\n";
+                                }
+}
+                        }
                         bool bLarge = ((mpTracker->GetMatchesInliers()>75)&&mbMonocular)||((mpTracker->GetMatchesInliers()>100)&&!mbMonocular);
                         Optimizer::LocalInertialBA(mpCurrentKeyFrame, &mbAbortBA, mpCurrentKeyFrame->GetMap(),num_FixedKF_BA,num_OptKF_BA,num_MPs_BA,num_edges_BA, bLarge, !mpCurrentKeyFrame->GetMap()->GetIniertialBA2());
+                        if(bPipeConstraintEnabled) ORB_SLAM3::ClearPipeBAConstraint();
+
+                        // Post-BA refit at the same slice plane (for drawing)
+                        if(bPipeHasContext)
+                        {
+                            PipeSection sec_ba = EstimateSectionCircleAtSlice(pipeSliceRefPre, pipeLocalKFs, pipeAxisUnit);
+                            if(sec_ba.valid)
+                            {
+                                pipeOst.r_ba = sec_ba.r_est;
+                                pipeOst.circle_center_ba = sec_ba.circle_center_w;
+                                pipeOst.slice_points_ba = sec_ba.n;
+                                pipeOst.fit_rmse_ba = sec_ba.fit_rmse;
+
+                                // Use BA-post circle for drawing
+                                pipeOst.u = sec_ba.u;
+                                pipeOst.v = sec_ba.v;
+                                pipeOst.circle_center = sec_ba.circle_center_w;
+                                pipeOst.slice_points = sec_ba.n;
+                                pipeOst.fit_rmse = sec_ba.fit_rmse;
+
+                                PipeOverlayBuffer::Instance().Set(pipeOst);
+                            }
+                            else
+                            {
+                                // Keep pre-BA overlay (r_ba stays 0), so UI still shows r_est
+                                PipeOverlayBuffer::Instance().Set(pipeOst);
+                            }
+                        }
+
+
                         b_doneLBA = true;
                     }
                     else
@@ -877,7 +1143,7 @@ void LocalMapping::Run()
                         std::vector<KeyFrame*> pipeLocalKFs;
                         Eigen::Vector3f pipeAxisUnit = Eigen::Vector3f::Zero();
 
-                        if(mbMonocular && !mbInertial)
+                        if(mbMonocular && !mbInertial && IsPipeRadiusBAEnabledByEnv())
                         {
                             Map* pMapPipe = mpCurrentKeyFrame->GetMap();
                             PipeScaleState &pst = GetPipeState(pMapPipe);

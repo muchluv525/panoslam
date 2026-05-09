@@ -42,6 +42,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <iomanip>
 
 
 using namespace std;
@@ -52,6 +54,78 @@ namespace ORB_SLAM3
 
 namespace
 {
+// -----------------------------------------------------------------------------
+// Pano + IMU debug helpers
+// -----------------------------------------------------------------------------
+// These helpers are intentionally local to Tracking.cc so this replacement file
+// does not require changing LocalMapping.h / Tracking.h.
+//
+// Environment controls:
+//   ORB_PANO_KEEP_RECENT_IMU_MAP=1  default: 1
+//       For equirectangular IMU_MONOCULAR debug, do not reset the active map
+//       only because BA2 has not finished yet. The state still becomes
+//       RECENTLY_LOST, so the tracker can try to recover.
+//
+//   ORB_PANO_IMU_MIN_INLIERS_AFTER_INIT=10  default: 10
+//       TrackLocalMap() inlier threshold for equirectangular IMU_MONOCULAR
+//       after IMU initialization. Original ORB-SLAM3 value is 15.
+//
+//   ORB_PANO_IMU_MIN_INLIERS_BEFORE_INIT=30 default: 30
+//       TrackLocalMap() inlier threshold for equirectangular IMU_MONOCULAR
+//       before IMU initialization. Original ORB-SLAM3 value is 50.
+static inline bool EnvFlagEnabled(const char* name, bool default_value)
+{
+    const char* v = std::getenv(name);
+    if(!v) return default_value;
+
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+
+    if(s == "1" || s == "true" || s == "on" || s == "yes") return true;
+    if(s == "0" || s == "false" || s == "off" || s == "no") return false;
+    return default_value;
+}
+
+static inline int EnvIntValue(const char* name, int default_value)
+{
+    const char* v = std::getenv(name);
+    if(!v) return default_value;
+    try
+    {
+        return std::stoi(std::string(v));
+    }
+    catch(...)
+    {
+        return default_value;
+    }
+}
+
+static inline bool IsEquirectangularCamera(const GeometricCamera* pCam)
+{
+    return pCam && pCam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR;
+}
+
+static inline bool KeepRecentlyInitializedPanoImuMapForDebug()
+{
+    return EnvFlagEnabled("ORB_PANO_KEEP_RECENT_IMU_MAP", true);
+}
+
+static inline int PanoImuMinInliersAfterInit()
+{
+    return std::max(5, EnvIntValue("ORB_PANO_IMU_MIN_INLIERS_AFTER_INIT", 10));
+}
+
+static inline int PanoImuMinInliersBeforeInit()
+{
+    return std::max(10, EnvIntValue("ORB_PANO_IMU_MIN_INLIERS_BEFORE_INIT", 30));
+}
+
+static inline std::string Bool01(bool v)
+{
+    return v ? "1" : "0";
+}
+
 static inline std::string ToUpperCopy(std::string s)
 {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (unsigned char)std::toupper(c); });
@@ -2450,19 +2524,65 @@ void Tracking::Track()
             // the camera we will use the local map again.
             if(bOK && !mbVO)
                 bOK = TrackLocalMap();
+
+            if(!bOK)
+                cout << "Fail to track local map!" << endl;
         }
 
         if(bOK)
             mState = OK;
         else if (mState == OK)
         {
-            if (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
+            const bool bImuSensor = (mSensor == System::IMU_MONOCULAR ||
+                                     mSensor == System::IMU_STEREO ||
+                                     mSensor == System::IMU_RGBD);
+
+            if (bImuSensor)
             {
                 Verbose::PrintMess("Track lost for less than one second...", Verbose::VERBOSITY_NORMAL);
-                if(!pCurrentMap->isImuInitialized() || !pCurrentMap->GetIniertialBA2())
+
+                Map* pMapDbg = mpAtlas ? mpAtlas->GetCurrentMap() : nullptr;
+                const bool bMapImuInitialized = pMapDbg ? pMapDbg->isImuInitialized() : false;
+                const bool bMapBA1 = pMapDbg ? pMapDbg->GetIniertialBA1() : false;
+                const bool bMapBA2 = pMapDbg ? pMapDbg->GetIniertialBA2() : false;
+                const bool bPanoFrame = IsEquirectangularCamera(mCurrentFrame.mpCamera) ||
+                                        IsEquirectangularCamera(mpCamera);
+
+                cout << "[IMU-RESET-CHECK] "
+                     << "FrameId=" << mCurrentFrame.mnId
+                     << " t=" << fixed << setprecision(6) << mCurrentFrame.mTimeStamp
+                     << " imuInit=" << Bool01(bMapImuInitialized)
+                     << " BA1=" << Bool01(bMapBA1)
+                     << " BA2=" << Bool01(bMapBA2)
+                     << " isPano=" << Bool01(bPanoFrame)
+                     << " mnMatchesInliers=" << mnMatchesInliers
+                     << " lastRelocFrameId=" << mnLastRelocFrameId
+                     << " keepRecentPanoImuMap=" << Bool01(KeepRecentlyInitializedPanoImuMapForDebug())
+                     << endl;
+
+                if(!bMapImuInitialized)
                 {
-                    cout << "IMU is not or recently initialized. Reseting active map..." << endl;
+                    cout << "IMU is not initialized. Reseting active map..." << endl;
                     mpSystem->ResetActiveMap();
+                }
+                else if(!bMapBA2)
+                {
+                    // For equirectangular IMU_MONOCULAR debugging, do not destroy a map
+                    // only because BA2 has not finished. This prevents cases such as
+                    // mnMatchesInliers=14, BA1=1, BA2=0 from immediately wiping a long run.
+                    // The tracker still enters RECENTLY_LOST and may recover on following frames.
+                    if(bPanoFrame && mSensor == System::IMU_MONOCULAR &&
+                       KeepRecentlyInitializedPanoImuMapForDebug())
+                    {
+                        cout << "[WARN] TrackLocalMap failed before BA2, but keep active map for pano IMU debug. "
+                             << "Set ORB_PANO_KEEP_RECENT_IMU_MAP=0 to restore original reset behavior."
+                             << endl;
+                    }
+                    else
+                    {
+                        cout << "IMU is not or recently initialized. Reseting active map..." << endl;
+                        mpSystem->ResetActiveMap();
+                    }
                 }
 
                 mState=RECENTLY_LOST;
@@ -3332,7 +3452,7 @@ bool Tracking::TrackLocalMap()
         SearchLocalPoints();
     }
 
-    const bool isPano = (mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR);
+    const bool isPano = IsEquirectangularCamera(mCurrentFrame.mpCamera) || IsEquirectangularCamera(mpCamera);
 
     // TOO check outliers before PO
     int aux1 = 0, aux2=0;
@@ -3467,9 +3587,21 @@ bool Tracking::TrackLocalMap()
     // --- sensor-specific gates ---
     if(mSensor == System::IMU_MONOCULAR)
     {
-        if((mnMatchesInliers<15 && mpAtlas->isImuInitialized()) ||
-           (mnMatchesInliers<50 && !mpAtlas->isImuInitialized()))
+        const bool bImuInitialized = mpAtlas->isImuInitialized();
+        const int minInliersAfterImuInit  = isPano ? PanoImuMinInliersAfterInit()  : 15;
+        const int minInliersBeforeImuInit = isPano ? PanoImuMinInliersBeforeInit() : 50;
+
+        if((mnMatchesInliers < minInliersAfterImuInit && bImuInitialized) ||
+           (mnMatchesInliers < minInliersBeforeImuInit && !bImuInitialized))
         {
+            cout << "[TLM-GATE] "
+                 << "FrameId=" << mCurrentFrame.mnId
+                 << " isPano=" << Bool01(isPano)
+                 << " imuInit=" << Bool01(bImuInitialized)
+                 << " mnMatchesInliers=" << mnMatchesInliers
+                 << " minAfterInit=" << minInliersAfterImuInit
+                 << " minBeforeInit=" << minInliersBeforeImuInit
+                 << endl;
             return false;
         }
         else

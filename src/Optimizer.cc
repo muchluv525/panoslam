@@ -3133,6 +3133,33 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
 
     bool bNonFixed = (lFixedKeyFrames.size() == 0);
 
+    // ---- Pipe radius soft-constraint payload for LocalInertialBA ----
+    // LocalMapping sets this payload before calling LocalInertialBA.
+    // In the inertial optimizer we use a point-only pipe-radius edge:
+    //     dist(Pw, pipe_axis_w) ~= r_ref
+    // The visual reprojection edges still couple MapPoints to poses, while IMU edges
+    // couple poses/velocities/biases temporally.
+    bool usePipeRadiusConstraint = false;
+    std::unordered_set<MapPoint*> pipeMPSet;
+    Eigen::Vector3d pipeCenter = Eigen::Vector3d::Zero();
+    Eigen::Vector3d pipeAxis = Eigen::Vector3d::UnitZ();
+    double pipeRref = 0.0;
+    double pipeSigma = 0.05;
+    {
+        std::lock_guard<std::mutex> lk(g_pipeBA.m);
+        if(g_pipeBA.valid && !g_pipeBA.mps.empty() && g_pipeBA.r_ref > 1e-6f && g_pipeBA.sigma_r > 1e-6f)
+        {
+            usePipeRadiusConstraint = true;
+            pipeCenter = g_pipeBA.center_w.cast<double>();
+            pipeAxis   = g_pipeBA.axis_unit.cast<double>();
+            if(pipeAxis.norm() > 1e-12) pipeAxis.normalize();
+            pipeRref   = double(g_pipeBA.r_ref);
+            pipeSigma  = double(g_pipeBA.sigma_r);
+            pipeMPSet.reserve(g_pipeBA.mps.size()*2);
+            for(MapPoint* p : g_pipeBA.mps) if(p) pipeMPSet.insert(p);
+        }
+    }
+
     // Setup optimizer
     g2o::SparseOptimizer optimizer;
     g2o::BlockSolverX::LinearSolverType * linearSolver;
@@ -3324,6 +3351,23 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
 
     const unsigned long iniMPid = maxKFid*5;
 
+    // ---- Pipe debug counters (LocalInertialBA) ----
+    int nPipeEdges = 0;
+    std::vector<EdgePipeRadiusPoint*> vpPipeEdges;
+    if(usePipeRadiusConstraint) vpPipeEdges.reserve(pipeMPSet.size());
+
+    auto MeanAbsPipeErrorInertial = [&](const std::vector<EdgePipeRadiusPoint*>& edges)->double
+    {
+        if(edges.empty()) return 0.0;
+        double s = 0.0;
+        for(auto* e : edges)
+        {
+            e->computeError();
+            s += std::fabs(e->error()(0));
+        }
+        return s / (double)edges.size();
+    };
+
     map<int,int> mVisEdges;
     for(int i=0;i<N;i++)
     {
@@ -3345,6 +3389,29 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
         vPoint->setId(id);
         vPoint->setMarginalized(true);
         optimizer.addVertex(vPoint);
+
+        // Pipe radius prior for inertial BA.
+        // This is intentionally point-only to avoid introducing a new VertexPose-specific
+        // binary edge. Pose is still affected through visual reprojection edges.
+        if(usePipeRadiusConstraint && pipeMPSet.find(pMP) != pipeMPSet.end())
+        {
+            EdgePipeRadiusPoint* ep = new EdgePipeRadiusPoint(pipeCenter, pipeAxis, pipeRref);
+            ep->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+
+            Eigen::Matrix<double,1,1> Info;
+            Info(0,0) = 1.0 / (pipeSigma*pipeSigma);
+            ep->setInformation(Info);
+
+            // Keep the constraint soft but robust against local outliers.
+            g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+            rk->setDelta((0.10 * pipeRref) / pipeSigma);
+            ep->setRobustKernel(rk);
+
+            optimizer.addEdge(ep);
+            vpPipeEdges.push_back(ep);
+            nPipeEdges++;
+        }
+
         const map<KeyFrame*,tuple<int,int>> observations = pMP->GetObservations();
 
         // Create visual constraints
@@ -3469,9 +3536,25 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
 
     optimizer.initializeOptimization();
     optimizer.computeActiveErrors();
+
+    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
+    {
+        std::cout << "[PipeIBA] edges=" << nPipeEdges
+                  << " r_ref=" << pipeRref
+                  << " sigma=" << pipeSigma
+                  << " mean|e|_pre=" << MeanAbsPipeErrorInertial(vpPipeEdges)
+                  << std::endl;
+    }
+
     float err = optimizer.activeRobustChi2();
     optimizer.optimize(opt_it); // Originally to 2
     float err_end = optimizer.activeRobustChi2();
+
+    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
+    {
+        std::cout << "[PipeIBA] mean|e|_post=" << MeanAbsPipeErrorInertial(vpPipeEdges)
+                  << std::endl;
+    }
     if(pbStopFlag)
         optimizer.setForceStopFlag(pbStopFlag);
 
@@ -3583,6 +3666,15 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
         pMP->SetWorldPos(vPoint->estimate().cast<float>());
         pMP->UpdateNormalAndDepth();
     }
+
+    int nInertialEdges = 0;
+    for(size_t i=0; i<vei.size(); ++i)
+        if(vei[i]) nInertialEdges++;
+
+    num_fixedKF = static_cast<int>(lFixedKeyFrames.size());
+    num_OptKF = static_cast<int>(vpOptimizableKFs.size() + lpOptVisKFs.size());
+    num_MPs = static_cast<int>(lLocalMapPoints.size());
+    num_edges = static_cast<int>(vpEdgesMono.size() + vpEdgesStereo.size()) + nPipeEdges + nInertialEdges;
 
     pMap->IncreaseChangeIndex();
 }

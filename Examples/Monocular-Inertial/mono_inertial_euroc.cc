@@ -23,6 +23,14 @@
 #include<chrono>
 #include <ctime>
 #include <sstream>
+#include <cstdlib>
+#include <cstring>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include<opencv2/core/core.hpp>
 
@@ -37,22 +45,66 @@ void LoadImages(const string &strImagePath, const string &strPathTimes,
 void LoadIMU(const string &strImuPath, vector<double> &vTimeStamps, vector<cv::Point3f> &vAcc, vector<cv::Point3f> &vGyro);
 
 double ttrack_tot = 0;
+
+static bool IsZeroOneArg(const char* s)
+{
+    if(!s) return false;
+    return std::strcmp(s, "0") == 0 || std::strcmp(s, "1") == 0;
+}
+
+static void SetPipeBAEnv(bool enable)
+{
+#ifdef _WIN32
+    _putenv_s("ORB_PIPE_BA", enable ? "1" : "0");
+#else
+    setenv("ORB_PIPE_BA", enable ? "1" : "0", 1);
+#endif
+}
 int main(int argc, char *argv[])
 {
 
     if(argc < 5)
     {
-        cerr << endl << "Usage: ./mono_inertial_euroc path_to_vocabulary path_to_settings path_to_sequence_folder_1 path_to_times_file_1 (path_to_image_folder_2 path_to_times_file_2 ... path_to_image_folder_N path_to_times_file_N) " << endl;
+        cerr << endl
+             << "Usage: ./mono_inertial_euroc "
+             << "path_to_vocabulary path_to_settings "
+             << "path_to_sequence_folder_1 path_to_times_file_1 "
+             << "(path_to_sequence_folder_2 path_to_times_file_2 ... path_to_sequence_folder_N path_to_times_file_N) "
+             << "[trajectory_name] [use_pipe_radius_constraint]" << endl
+             << endl
+             << "use_pipe_radius_constraint:" << endl
+             << "  0 = disable pipe radius constraint" << endl
+             << "  1 = enable pipe radius constraint, including IMU_MONOCULAR LocalInertialBA" << endl
+             << endl
+             << "Examples:" << endl
+             << "  ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt 0" << endl
+             << "  ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt pano_vio 0" << endl
+             << "  ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt pano_vio_pipe 1" << endl
+             << endl;
         return 1;
     }
 
-    const int num_seq = (argc-3)/2;
+    // Optional last argument:
+    //   0 = disable pipe radius constraint
+    //   1 = enable pipe radius constraint
+    // The flag is passed to LocalMapping/Optimizer through ORB_PIPE_BA.
+    bool bUsePipeRadiusConstraint = false;
+    int argc_effective = argc;
+    if(argc >= 6 && IsZeroOneArg(argv[argc-1]))
+    {
+        bUsePipeRadiusConstraint = (std::atoi(argv[argc-1]) != 0);
+        argc_effective = argc - 1;
+    }
+    SetPipeBAEnv(bUsePipeRadiusConstraint);
+    cout << "[PipeBA] ORB_PIPE_BA=" << (bUsePipeRadiusConstraint ? 1 : 0) << endl;
+
+    const int num_seq = (argc_effective-3)/2;
     cout << "num_seq = " << num_seq << endl;
-    bool bFileName= (((argc-3) % 2) == 1);
+    bool bFileName= (((argc_effective-3) % 2) == 1);
     string file_name;
     if (bFileName)
     {
-        file_name = string(argv[argc-1]);
+        file_name = string(argv[argc_effective-1]);
         cout << "file name: " << file_name << endl;
     }
 
@@ -235,8 +287,8 @@ int main(int argc, char *argv[])
     // Save camera trajectory
     if (bFileName)
     {
-        const string kf_file =  "kf_" + string(argv[argc-1]) + ".txt";
-        const string f_file =  "f_" + string(argv[argc-1]) + ".txt";
+        const string kf_file =  "kf_" + file_name + ".txt";
+        const string f_file =  "f_" + file_name + ".txt";
         SLAM.SaveTrajectoryEuRoC(f_file);
         SLAM.SaveKeyFrameTrajectoryEuRoC(kf_file);
     }
