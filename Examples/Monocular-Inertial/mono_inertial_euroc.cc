@@ -25,6 +25,7 @@
 #include <sstream>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -46,19 +47,12 @@ void LoadIMU(const string &strImuPath, vector<double> &vTimeStamps, vector<cv::P
 
 double ttrack_tot = 0;
 
-static bool IsZeroOneArg(const char* s)
+static double GetEnvDouble(const char* name, double default_value)
 {
-    if(!s) return false;
-    return std::strcmp(s, "0") == 0 || std::strcmp(s, "1") == 0;
-}
-
-static void SetPipeBAEnv(bool enable)
-{
-#ifdef _WIN32
-    _putenv_s("ORB_PIPE_BA", enable ? "1" : "0");
-#else
-    setenv("ORB_PIPE_BA", enable ? "1" : "0", 1);
-#endif
+    const char* v = std::getenv(name);
+    if(!v) return default_value;
+    try { return std::stod(std::string(v)); }
+    catch(...) { return default_value; }
 }
 int main(int argc, char *argv[])
 {
@@ -70,34 +64,21 @@ int main(int argc, char *argv[])
              << "path_to_vocabulary path_to_settings "
              << "path_to_sequence_folder_1 path_to_times_file_1 "
              << "(path_to_sequence_folder_2 path_to_times_file_2 ... path_to_sequence_folder_N path_to_times_file_N) "
-             << "[trajectory_name] [use_pipe_radius_constraint]" << endl
+             << "[trajectory_name]" << endl
              << endl
-             << "use_pipe_radius_constraint:" << endl
-             << "  0 = disable pipe radius constraint" << endl
-             << "  1 = enable pipe radius constraint, including IMU_MONOCULAR LocalInertialBA" << endl
+             << "Strict pano-VIO diagnostic build:" << endl
+             << "  - no visual fallback" << endl
+             << "  - no relaxed IMU tracking gate" << endl
+             << "  - optional time scan via ORB_IMAGE_TIME_OFFSET_SEC" << endl
              << endl
              << "Examples:" << endl
-             << "  ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt 0" << endl
-             << "  ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt pano_vio 0" << endl
-             << "  ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt pano_vio_pipe 1" << endl
+             << "  ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt" << endl
+             << "  ORB_IMAGE_TIME_OFFSET_SEC=0.02 ./mono_inertial_euroc ORBvoc.txt pano_imu.yaml dataset times.txt pano_vio_dt002" << endl
              << endl;
         return 1;
     }
 
-    // Optional last argument:
-    //   0 = disable pipe radius constraint
-    //   1 = enable pipe radius constraint
-    // The flag is passed to LocalMapping/Optimizer through ORB_PIPE_BA.
-    bool bUsePipeRadiusConstraint = false;
-    int argc_effective = argc;
-    if(argc >= 6 && IsZeroOneArg(argv[argc-1]))
-    {
-        bUsePipeRadiusConstraint = (std::atoi(argv[argc-1]) != 0);
-        argc_effective = argc - 1;
-    }
-    SetPipeBAEnv(bUsePipeRadiusConstraint);
-    cout << "[PipeBA] ORB_PIPE_BA=" << (bUsePipeRadiusConstraint ? 1 : 0) << endl;
-
+    const int argc_effective = argc;
     const int num_seq = (argc_effective-3)/2;
     cout << "num_seq = " << num_seq << endl;
     bool bFileName= (((argc_effective-3) % 2) == 1);
@@ -107,6 +88,9 @@ int main(int argc, char *argv[])
         file_name = string(argv[argc_effective-1]);
         cout << "file name: " << file_name << endl;
     }
+
+    const double imageTimeOffsetSec = GetEnvDouble("ORB_IMAGE_TIME_OFFSET_SEC", 0.0);
+    cout << "[TIME-OFFSET] ORB_IMAGE_TIME_OFFSET_SEC=" << imageTimeOffsetSec << " sec" << endl;
 
     // Load all sequences:
     int seq;
@@ -154,11 +138,40 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        // Find first imu to be considered, supposing imu measurements start first
+        // Find first imu to be considered.
+        // IMPORTANT for time-offset scan:
+        // If the image timestamp passed to SLAM is shifted by ORB_IMAGE_TIME_OFFSET_SEC,
+        // the IMU selection boundary must use the same shifted timestamp. Otherwise positive
+        // offsets make the image time later than the last IMU sample we feed to Tracking.
+        const double firstCamTimeForImu = vTimestampsCam[seq][0] + imageTimeOffsetSec;
 
-        while(vTimestampsImu[seq][first_imu[seq]]<=vTimestampsCam[seq][0])
+        while(first_imu[seq] < nImu[seq] &&
+              vTimestampsImu[seq][first_imu[seq]] <= firstCamTimeForImu)
+        {
             first_imu[seq]++;
-        first_imu[seq]--; // first imu measurement to be considered
+        }
+
+        // ORB-SLAM3 EuRoC loader convention: keep one IMU sample just before the first frame,
+        // so the first interval has a valid starting sample. Clamp for large negative offsets.
+        first_imu[seq]--;
+        if(first_imu[seq] < 0)
+            first_imu[seq] = 0;
+
+        if(first_imu[seq] >= nImu[seq])
+        {
+            cerr << "[TIME-OFFSET] ERROR: first_imu out of range for sequence " << seq
+                 << ". firstCamTimeForImu=" << fixed << setprecision(9) << firstCamTimeForImu
+                 << ", imu_range=[" << vTimestampsImu[seq].front()
+                 << ", " << vTimestampsImu[seq].back() << "]" << endl;
+            return 1;
+        }
+
+        cout << "[TIME-OFFSET] seq=" << seq
+             << " first_cam_raw=" << fixed << setprecision(9) << vTimestampsCam[seq][0]
+             << " first_cam_slam=" << firstCamTimeForImu
+             << " first_imu_idx=" << first_imu[seq]
+             << " first_imu_time=" << vTimestampsImu[seq][first_imu[seq]]
+             << endl;
 
     }
 
@@ -188,7 +201,8 @@ int main(int argc, char *argv[])
             // Read image from file
             im = cv::imread(vstrImageFilenames[seq][ni],cv::IMREAD_UNCHANGED); //CV_LOAD_IMAGE_UNCHANGED);
 
-            double tframe = vTimestampsCam[seq][ni];
+            const double tframe_raw = vTimestampsCam[seq][ni];
+            const double tframe = tframe_raw + imageTimeOffsetSec;
 
             if(im.empty())
             {
@@ -220,19 +234,47 @@ int main(int argc, char *argv[])
 #endif
             }
 
-            // Load imu measurements from previous frame
+            // Load IMU measurements up to the SAME timestamp passed to SLAM.
+            // tframe is already corrected by ORB_IMAGE_TIME_OFFSET_SEC.
             vImuMeas.clear();
 
-            if(ni>0)
+            if(ni > 0)
             {
-                // cout << "t_cam " << tframe << endl;
+                const int imu_start_idx = first_imu[seq];
 
-                while(vTimestampsImu[seq][first_imu[seq]]<=vTimestampsCam[seq][ni])
+                while(first_imu[seq] < nImu[seq] &&
+                      vTimestampsImu[seq][first_imu[seq]] <= tframe)
                 {
-                    vImuMeas.push_back(ORB_SLAM3::IMU::Point(vAcc[seq][first_imu[seq]].x,vAcc[seq][first_imu[seq]].y,vAcc[seq][first_imu[seq]].z,
-                                                             vGyro[seq][first_imu[seq]].x,vGyro[seq][first_imu[seq]].y,vGyro[seq][first_imu[seq]].z,
-                                                             vTimestampsImu[seq][first_imu[seq]]));
+                    vImuMeas.push_back(ORB_SLAM3::IMU::Point(
+                        vAcc[seq][first_imu[seq]].x,
+                        vAcc[seq][first_imu[seq]].y,
+                        vAcc[seq][first_imu[seq]].z,
+                        vGyro[seq][first_imu[seq]].x,
+                        vGyro[seq][first_imu[seq]].y,
+                        vGyro[seq][first_imu[seq]].z,
+                        vTimestampsImu[seq][first_imu[seq]]));
                     first_imu[seq]++;
+                }
+
+                if(vImuMeas.empty())
+                {
+                    cerr << "[TIME-OFFSET] WARN: no IMU measurements for frame " << ni
+                         << " seq=" << seq
+                         << " tframe_raw=" << fixed << setprecision(9) << tframe_raw
+                         << " tframe_slam=" << tframe
+                         << " imu_start_idx=" << imu_start_idx
+                         << " first_imu_idx=" << first_imu[seq]
+                         << " imu_range=[" << vTimestampsImu[seq].front()
+                         << ", " << vTimestampsImu[seq].back() << "]"
+                         << endl;
+                }
+                else if(first_imu[seq] >= nImu[seq])
+                {
+                    cerr << "[TIME-OFFSET] WARN: reached end of IMU buffer at frame " << ni
+                         << " seq=" << seq
+                         << " tframe_slam=" << fixed << setprecision(9) << tframe
+                         << " last_imu_time=" << vTimestampsImu[seq].back()
+                         << endl;
                 }
             }
 
@@ -244,7 +286,7 @@ int main(int argc, char *argv[])
 
             // Pass the image to the SLAM system
             // cout << "tframe = " << tframe << endl;
-            SLAM.TrackMonocular(im,tframe,vImuMeas); // TODO change to monocular_inertial
+            SLAM.TrackMonocular(im, tframe, vImuMeas);
 
     #ifdef COMPILEDWITHC11
             std::chrono::steady_clock::time_point t2 = std::chrono::steady_clock::now();
@@ -263,14 +305,15 @@ int main(int argc, char *argv[])
 
             vTimesTrack[ni]=ttrack;
 
-            // Wait to load the next frame
+            // Wait to load the next frame. Use raw camera timestamps here: this only
+            // controls playback speed and must not mix raw and shifted timestamps.
             double T=0;
             if(ni<nImages[seq]-1)
-                T = vTimestampsCam[seq][ni+1]-tframe;
+                T = vTimestampsCam[seq][ni+1]-tframe_raw;
             else if(ni>0)
-                T = tframe-vTimestampsCam[seq][ni-1];
+                T = tframe_raw-vTimestampsCam[seq][ni-1];
 
-            if(ttrack<T)
+            if(T > 0.0 && ttrack<T)
                 usleep((T-ttrack)*1e6); // 1e6
         }
         if(seq < num_seq - 1)
@@ -333,30 +376,86 @@ void LoadIMU(const string &strImuPath, vector<double> &vTimeStamps, vector<cv::P
     vAcc.reserve(5000);
     vGyro.reserve(5000);
 
+    if(!fImu.is_open())
+    {
+        cerr << "[LoadIMU] ERROR: cannot open IMU file: " << strImuPath << endl;
+        return;
+    }
+
+    size_t nLine = 0;
+    size_t nSkip = 0;
+
     while(!fImu.eof())
     {
         string s;
         getline(fImu,s);
-        if (s[0] == '#')
+        ++nLine;
+
+        // trim left spaces
+        size_t first = s.find_first_not_of(" \t\r\n");
+        if(first == string::npos)
+            continue;
+        s = s.substr(first);
+
+        // skip EuRoC comment header or normal CSV header
+        if(s.empty() || s[0] == '#')
             continue;
 
-        if(!s.empty())
-        {
-            string item;
-            size_t pos = 0;
-            double data[7];
-            int count = 0;
-            while ((pos = s.find(',')) != string::npos) {
-                item = s.substr(0, pos);
-                data[count++] = stod(item);
-                s.erase(0, pos + 1);
-            }
-            item = s.substr(0, pos);
-            data[6] = stod(item);
+        // If the first non-space char is not part of a number, treat as header.
+        // Example:
+        // Timestamp[nanosec],gx[rad/s],gy[rad/s],gz[rad/s],ax[m/s^2],ay[m/s^2],az[m/s^2],Unix time[nanosec]
+        const char c0 = s[0];
+        if(!((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.'))
+            continue;
 
-            vTimeStamps.push_back(data[0]/1e9);
-            vAcc.push_back(cv::Point3f(data[4],data[5],data[6]));
-            vGyro.push_back(cv::Point3f(data[1],data[2],data[3]));
+        vector<double> data;
+        data.reserve(8);
+
+        string item;
+        stringstream ss(s);
+        bool bBadLine = false;
+        while(getline(ss, item, ','))
+        {
+            // trim token
+            size_t a = item.find_first_not_of(" \t\r\n");
+            size_t b = item.find_last_not_of(" \t\r\n");
+            if(a == string::npos)
+            {
+                bBadLine = true;
+                break;
+            }
+            item = item.substr(a, b - a + 1);
+
+            try
+            {
+                data.push_back(stod(item));
+            }
+            catch(...)
+            {
+                bBadLine = true;
+                break;
+            }
         }
+
+        // Need at least: timestamp,gx,gy,gz,ax,ay,az
+        // If there is an 8th column, e.g. Unix time[nanosec], ignore it.
+        if(bBadLine || data.size() < 7)
+        {
+            ++nSkip;
+            if(nSkip <= 5)
+                cerr << "[LoadIMU] skip invalid line " << nLine << ": " << s << endl;
+            continue;
+        }
+
+        vTimeStamps.push_back(data[0]/1e9);
+        vAcc.push_back(cv::Point3f(data[4],data[5],data[6]));
+        vGyro.push_back(cv::Point3f(data[1],data[2],data[3]));
     }
+
+    cout << "[LoadIMU] loaded " << vTimeStamps.size() << " imu samples";
+    if(!vTimeStamps.empty())
+        cout << ", time range = [" << fixed << setprecision(9) << vTimeStamps.front() << ", " << vTimeStamps.back() << "]";
+    if(nSkip > 0)
+        cout << ", skipped = " << nSkip;
+    cout << endl;
 }

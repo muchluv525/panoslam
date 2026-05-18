@@ -19,6 +19,7 @@
 #include "G2oTypes.h"
 #include "ImuTypes.h"
 #include "Converter.h"
+#include "GeometricCamera.h"
 namespace ORB_SLAM3
 {
 
@@ -186,6 +187,23 @@ Eigen::Vector3d ImuCamPose::ProjectStereo(const Eigen::Vector3d &Xw, int cam_idx
 
 bool ImuCamPose::isDepthPositive(const Eigen::Vector3d &Xw, int cam_idx) const
 {
+    // Equirectangular / panoramic camera has full 360-degree horizontal visibility.
+    // A point with negative camera-frame Z can still be a valid observation, so the
+    // pinhole-style positive-depth gate must be disabled for panoramic cameras.
+    if(cam_idx >= 0 && cam_idx < static_cast<int>(pCamera.size()) &&
+       pCamera[cam_idx] &&
+       pCamera[cam_idx]->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR)
+    {
+        return true;
+    }
+
+    // Keep the original pinhole/fisheye/stereo behavior for non-panoramic cameras.
+    if(cam_idx < 0 || cam_idx >= static_cast<int>(Rcw.size()) ||
+       cam_idx >= static_cast<int>(tcw.size()))
+    {
+        return false;
+    }
+
     return (Rcw[cam_idx].row(2) * Xw + tcw[cam_idx](2)) > 0.0;
 }
 

@@ -29,10 +29,25 @@
 
 #include<mutex>
 #include<thread>
+#include <cstdlib>
+#include <string>
+#include <algorithm>
 
 
 namespace ORB_SLAM3
 {
+
+namespace
+{
+static inline bool FpsDebugEnabled()
+{
+    const char* v = std::getenv("ORB_FPS_DEBUG");
+    if(!v) return false;
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+    return s == "1" || s == "true" || s == "on" || s == "yes";
+}
+}
 
 LoopClosing::LoopClosing(Atlas *pAtlas, KeyFrameDatabase *pDB, ORBVocabulary *pVoc, const bool bFixScale, const bool bActiveLC):
     mbResetRequested(false), mbResetActiveMapRequested(false), mbFinishRequested(false), mbFinished(true), mpAtlas(pAtlas),
@@ -327,7 +342,8 @@ void LoopClosing::Run()
             break;
         }
 
-        PERF_PRINT_1HZ();
+        if(FpsDebugEnabled())
+            PERF_PRINT_1HZ();
         usleep(5000);
     }
 

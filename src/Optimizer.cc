@@ -221,6 +221,256 @@ private:
     double mRref             = 0.0;
 };
 
+// -----------------------------------------------------------------------------
+// Equirectangular reprojection edge for IMU tracking optimization.
+//
+// Why this local edge exists:
+//   PoseInertialOptimizationLastKeyFrame()/LastFrame() optimize VertexPose
+//   (body pose + velocity + IMU biases), while the existing
+//   EdgeSE3ProjectEquirectOnlyPose works with g2o::VertexSE3Expmap.
+//   Reusing EdgeMonoOnlyPose for 360 images is dangerous because it can still
+//   rely on pinhole-style positive-depth assumptions and has no seam-aware
+//   horizontal residual. This edge keeps the inertial optimizer on the same
+//   equirectangular pixel model used by PoseOptimization().
+// -----------------------------------------------------------------------------
+static inline bool IsEquirectCameraForInertial(const GeometricCamera* pCam)
+{
+    return pCam && pCam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR;
+}
+
+static inline double WrapAnglePixelResidual(double du, double width)
+{
+    if(width <= 0.0 || !std::isfinite(width)) return du;
+    du = std::fmod(du + 0.5 * width, width);
+    if(du < 0.0) du += width;
+    return du - 0.5 * width;
+}
+
+static inline Eigen::Vector2d ProjectEquirectForInertial(const Eigen::Vector3d& Xc,
+                                                         double cols,
+                                                         double rows)
+{
+    const double x = Xc.x();
+    const double y = Xc.y();
+    const double z = Xc.z();
+    const double L = std::max(1e-12, Xc.norm());
+
+    double yy = y / L;
+    if(yy >  1.0) yy =  1.0;
+    if(yy < -1.0) yy = -1.0;
+
+    const double theta = std::atan2(x, z);
+    const double u = (theta / (2.0 * M_PI) + 0.5) * cols;
+    const double v = (0.5 + std::asin(yy) / M_PI) * rows;
+
+    return Eigen::Vector2d(u, v);
+}
+
+static inline Eigen::Matrix<double,2,3> ProjectEquirectJacForInertial(const Eigen::Vector3d& Xc,
+                                                                       double cols,
+                                                                       double rows)
+{
+    const double x = Xc.x();
+    const double y = Xc.y();
+    const double z = Xc.z();
+
+    const double xz2 = std::max(1e-12, x*x + z*z);
+    const double sqrt_xz2 = std::max(1e-12, std::sqrt(xz2));
+    const double L2 = std::max(1e-12, x*x + y*y + z*z);
+
+    Eigen::Matrix<double,2,3> J;
+    J.setZero();
+
+    // u = W * (0.5 + atan2(x,z)/(2*pi))
+    J(0,0) = (cols / (2.0 * M_PI)) * z / xz2;
+    J(0,1) = 0.0;
+    J(0,2) = -(cols / (2.0 * M_PI)) * x / xz2;
+
+    // v = H * (0.5 + asin(y / ||Xc||)/pi)
+    J(1,0) = -(rows / M_PI) * x * y / (L2 * sqrt_xz2);
+    J(1,1) =  (rows / M_PI) * sqrt_xz2 / L2;
+    J(1,2) = -(rows / M_PI) * z * y / (L2 * sqrt_xz2);
+
+    return J;
+}
+
+class EdgePanoOnlyPoseForInertial : public g2o::BaseUnaryEdge<2, Eigen::Vector2d, VertexPose>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgePanoOnlyPoseForInertial(const Eigen::Vector3f& Xw_, int cam_idx_, double cols_, double rows_)
+        : Xw(Xw_.cast<double>()), cam_idx(cam_idx_), cols(cols_), rows(rows_)
+    {
+    }
+
+    void computeError() override
+    {
+        const VertexPose* VPose = static_cast<const VertexPose*>(_vertices[0]);
+        const Eigen::Matrix3d& Rcw = VPose->estimate().Rcw[cam_idx];
+        const Eigen::Vector3d& tcw = VPose->estimate().tcw[cam_idx];
+        const Eigen::Vector3d Xc = Rcw * Xw + tcw;
+
+        const Eigen::Vector2d proj = ProjectEquirectForInertial(Xc, cols, rows);
+
+        // Horizontal residual must be seam-aware.  For example, a feature at u=2
+        // and a projection at u=958 in a 960px panorama is a 4px error, not 956px.
+        _error[0] = WrapAnglePixelResidual(_measurement[0] - proj[0], cols);
+        _error[1] = _measurement[1] - proj[1];
+    }
+
+    void linearizeOplus() override
+    {
+        const VertexPose* VPose = static_cast<const VertexPose*>(_vertices[0]);
+        const Eigen::Matrix3d& Rcw = VPose->estimate().Rcw[cam_idx];
+        const Eigen::Vector3d& tcw = VPose->estimate().tcw[cam_idx];
+        const Eigen::Vector3d Xc = Rcw * Xw + tcw;
+
+        // Same VertexPose update convention as EdgeMonoOnlyPose in G2oTypes.cc.
+        const Eigen::Vector3d Xb = VPose->estimate().Rbc[cam_idx] * Xc + VPose->estimate().tbc[cam_idx];
+        const Eigen::Matrix3d& Rcb = VPose->estimate().Rcb[cam_idx];
+
+        const Eigen::Matrix<double,2,3> proj_jac = ProjectEquirectJacForInertial(Xc, cols, rows);
+
+        const double x = Xb(0);
+        const double y = Xb(1);
+        const double z = Xb(2);
+        Eigen::Matrix<double,3,6> SE3deriv;
+        SE3deriv << 0.0,  z,  -y, 1.0, 0.0, 0.0,
+                   -z , 0.0,   x, 0.0, 1.0, 0.0,
+                    y ,  -x, 0.0, 0.0, 0.0, 1.0;
+
+        // Keep the same sign convention as EdgeMonoOnlyPose.
+        _jacobianOplusXi = proj_jac * Rcb * SE3deriv;
+    }
+
+    bool read(std::istream&) override { return false; }
+    bool write(std::ostream&) const override { return false; }
+
+    bool isDepthPositive() const { return true; }
+
+    Eigen::Matrix<double,6,6> GetHessian()
+    {
+        linearizeOplus();
+        return _jacobianOplusXi.transpose() * information() * _jacobianOplusXi;
+    }
+
+private:
+    Eigen::Vector3d Xw = Eigen::Vector3d::Zero();
+    int cam_idx = 0;
+    double cols = 0.0;
+    double rows = 0.0;
+};
+
+
+// Binary equirectangular reprojection edge for LocalInertialBA().
+// Unlike EdgePanoOnlyPoseForInertial, this one optimizes both the MapPoint
+// vertex and the IMU/body pose vertex, matching the role of EdgeMono in the
+// original LocalInertialBA but with 360-degree projection and seam wrapping.
+class EdgePanoPosePointForInertial : public g2o::BaseBinaryEdge<2, Eigen::Vector2d, g2o::VertexSBAPointXYZ, VertexPose>
+{
+public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    EdgePanoPosePointForInertial(int cam_idx_, double cols_, double rows_)
+        : cam_idx(cam_idx_), cols(cols_), rows(rows_)
+    {
+    }
+
+    void computeError() override
+    {
+        const g2o::VertexSBAPointXYZ* VPoint = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        const VertexPose* VPose = static_cast<const VertexPose*>(_vertices[1]);
+
+        const Eigen::Matrix3d& Rcw = VPose->estimate().Rcw[cam_idx];
+        const Eigen::Vector3d& tcw = VPose->estimate().tcw[cam_idx];
+        const Eigen::Vector3d Xc = Rcw * VPoint->estimate() + tcw;
+
+        const Eigen::Vector2d proj = ProjectEquirectForInertial(Xc, cols, rows);
+        _error[0] = WrapAnglePixelResidual(_measurement[0] - proj[0], cols);
+        _error[1] = _measurement[1] - proj[1];
+    }
+
+    void linearizeOplus() override
+    {
+        const g2o::VertexSBAPointXYZ* VPoint = static_cast<const g2o::VertexSBAPointXYZ*>(_vertices[0]);
+        const VertexPose* VPose = static_cast<const VertexPose*>(_vertices[1]);
+
+        const Eigen::Matrix3d& Rcw = VPose->estimate().Rcw[cam_idx];
+        const Eigen::Vector3d& tcw = VPose->estimate().tcw[cam_idx];
+        const Eigen::Vector3d Xc = Rcw * VPoint->estimate() + tcw;
+
+        const Eigen::Vector3d Xb = VPose->estimate().Rbc[cam_idx] * Xc + VPose->estimate().tbc[cam_idx];
+        const Eigen::Matrix3d& Rcb = VPose->estimate().Rcb[cam_idx];
+
+        const Eigen::Matrix<double,2,3> proj_jac = ProjectEquirectJacForInertial(Xc, cols, rows);
+
+        // Point Jacobian: same sign convention as EdgeMono because error = obs - project().
+        _jacobianOplusXi = -proj_jac * Rcw;
+
+        const double x = Xb(0);
+        const double y = Xb(1);
+        const double z = Xb(2);
+        Eigen::Matrix<double,3,6> SE3deriv;
+        SE3deriv << 0.0,  z,  -y, 1.0, 0.0, 0.0,
+                   -z , 0.0,   x, 0.0, 1.0, 0.0,
+                    y ,  -x, 0.0, 0.0, 0.0, 1.0;
+
+        _jacobianOplusXj = proj_jac * Rcb * SE3deriv;
+    }
+
+    bool read(std::istream&) override { return false; }
+    bool write(std::ostream&) const override { return false; }
+
+    // For a 360-degree camera, points behind the conventional +Z pinhole
+    // direction are still valid observations. Do not apply z>0 culling.
+    bool isDepthPositive() const { return true; }
+
+private:
+    int cam_idx = 0;
+    double cols = 0.0;
+    double rows = 0.0;
+};
+
+static inline double CameraParamOrFallback(GeometricCamera* pCam, int idx, double fallback)
+{
+    if(!pCam) return fallback;
+    if(idx < 0 || idx >= static_cast<int>(pCam->size())) return fallback;
+    const double v = static_cast<double>(pCam->getParameter(idx));
+    return (v > 0.0 && std::isfinite(v)) ? v : fallback;
+}
+
+static inline EdgePanoOnlyPoseForInertial* MakePanoOnlyPoseEdgeForInertial(Frame* pFrame,
+                                                                            MapPoint* pMP,
+                                                                            VertexPose* VP,
+                                                                            const cv::KeyPoint& kpUn,
+                                                                            int cam_idx,
+                                                                            GeometricCamera* pCam,
+                                                                            double fallbackCols,
+                                                                            double fallbackRows,
+                                                                            float thHuberMono)
+{
+    const double cols = CameraParamOrFallback(pCam, 0, fallbackCols);
+    const double rows = CameraParamOrFallback(pCam, 1, fallbackRows);
+
+    Eigen::Matrix<double,2,1> obs;
+    obs << kpUn.pt.x, kpUn.pt.y;
+
+    EdgePanoOnlyPoseForInertial* e = new EdgePanoOnlyPoseForInertial(pMP->GetWorldPos(), cam_idx, cols, rows);
+    e->setVertex(0, VP);
+    e->setMeasurement(obs);
+
+    const float unc2 = pCam ? pCam->uncertainty2(obs) : 1.0f;
+    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave] / std::max(unc2, 1e-6f);
+    e->setInformation(Eigen::Matrix2d::Identity() * invSigma2);
+
+    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+    e->setRobustKernel(rk);
+    rk->setDelta(thHuberMono);
+
+    return e;
+}
+
 } // anonymous
 void Optimizer::GlobalBundleAdjustemnt(Map* pMap, int nIterations, bool* pbStopFlag, const unsigned long nLoopKF, const bool bRobust)
 {
@@ -3332,6 +3582,17 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
     vector<MapPoint*> vpMapPointEdgeMono;
     vpMapPointEdgeMono.reserve(nExpectedSize);
 
+    // Equirectangular monocular observations for LocalInertialBA.
+    // Stored separately so outlier rejection can avoid pinhole positive-depth checks.
+    vector<EdgePanoPosePointForInertial*> vpEdgesPanoMono;
+    vpEdgesPanoMono.reserve(nExpectedSize);
+
+    vector<KeyFrame*> vpEdgeKFPanoMono;
+    vpEdgeKFPanoMono.reserve(nExpectedSize);
+
+    vector<MapPoint*> vpMapPointEdgePanoMono;
+    vpMapPointEdgePanoMono.reserve(nExpectedSize);
+
     // Stereo
     vector<EdgeStereo*> vpEdgesStereo;
     vpEdgesStereo.reserve(nExpectedSize);
@@ -3437,26 +3698,53 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
                     Eigen::Matrix<double,2,1> obs;
                     obs << kpUn.pt.x, kpUn.pt.y;
 
-                    EdgeMono* e = new EdgeMono(0);
+                    const bool bEquirect = IsEquirectCameraForInertial(pKFi->mpCamera);
+                    if(bEquirect)
+                    {
+                        const double cols = CameraParamOrFallback(pKFi->mpCamera, 0, pKFi->mnMaxX - pKFi->mnMinX);
+                        const double rows = CameraParamOrFallback(pKFi->mpCamera, 1, pKFi->mnMaxY - pKFi->mnMinY);
 
-                    e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
-                    e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
-                    e->setMeasurement(obs);
+                        EdgePanoPosePointForInertial* e = new EdgePanoPosePointForInertial(0, cols, rows);
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                        e->setMeasurement(obs);
 
-                    // Add here uncerteinty
-                    const float unc2 = pKFi->mpCamera->uncertainty2(obs);
+                        const float unc2 = std::max(pKFi->mpCamera->uncertainty2(obs), 1e-6f);
+                        const float invSigma2 = pKFi->mvInvLevelSigma2[kpUn.octave] / unc2;
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
 
-                    const float &invSigma2 = pKFi->mvInvLevelSigma2[kpUn.octave]/unc2;
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuberMono);
+                        optimizer.addEdge(e);
+                        vpEdgesPanoMono.push_back(e);
+                        vpEdgeKFPanoMono.push_back(pKFi);
+                        vpMapPointEdgePanoMono.push_back(pMP);
+                    }
+                    else
+                    {
+                        EdgeMono* e = new EdgeMono(0);
 
-                    optimizer.addEdge(e);
-                    vpEdgesMono.push_back(e);
-                    vpEdgeKFMono.push_back(pKFi);
-                    vpMapPointEdgeMono.push_back(pMP);
+                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                        e->setMeasurement(obs);
+
+                        // Add here uncertainty
+                        const float unc2 = std::max(pKFi->mpCamera->uncertainty2(obs), 1e-6f);
+
+                        const float invSigma2 = pKFi->mvInvLevelSigma2[kpUn.octave]/unc2;
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
+
+                        optimizer.addEdge(e);
+                        vpEdgesMono.push_back(e);
+                        vpEdgeKFMono.push_back(pKFi);
+                        vpMapPointEdgeMono.push_back(pMP);
+                    }
                 }
                 // Stereo-observation
                 else if(leftIndex != -1)// Stereo observation
@@ -3496,32 +3784,62 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
 
                     if(rightIndex != -1 ){
                         rightIndex -= pKFi->NLeft;
-                        mVisEdges[pKFi->mnId]++;
+                        if(rightIndex >= 0 && rightIndex < static_cast<int>(pKFi->mvKeysRight.size()))
+                        {
+                            mVisEdges[pKFi->mnId]++;
 
-                        Eigen::Matrix<double,2,1> obs;
-                        cv::KeyPoint kp = pKFi->mvKeysRight[rightIndex];
-                        obs << kp.pt.x, kp.pt.y;
+                            Eigen::Matrix<double,2,1> obs;
+                            cv::KeyPoint kp = pKFi->mvKeysRight[rightIndex];
+                            obs << kp.pt.x, kp.pt.y;
 
-                        EdgeMono* e = new EdgeMono(1);
+                            const bool bEquirect2 = IsEquirectCameraForInertial(pKFi->mpCamera2);
+                            if(bEquirect2)
+                            {
+                                const double cols = CameraParamOrFallback(pKFi->mpCamera2, 0, pKFi->mnMaxX - pKFi->mnMinX);
+                                const double rows = CameraParamOrFallback(pKFi->mpCamera2, 1, pKFi->mnMaxY - pKFi->mnMinY);
 
-                        e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
-                        e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
-                        e->setMeasurement(obs);
+                                EdgePanoPosePointForInertial* e = new EdgePanoPosePointForInertial(1, cols, rows);
+                                e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                                e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                                e->setMeasurement(obs);
 
-                        // Add here uncerteinty
-                        const float unc2 = pKFi->mpCamera->uncertainty2(obs);
+                                const float unc2 = std::max(pKFi->mpCamera2->uncertainty2(obs), 1e-6f);
+                                const float invSigma2 = pKFi->mvInvLevelSigma2[kp.octave]/unc2;
+                                e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
 
-                        const float &invSigma2 = pKFi->mvInvLevelSigma2[kpUn.octave]/unc2;
-                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                                g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                                e->setRobustKernel(rk);
+                                rk->setDelta(thHuberMono);
 
-                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                        e->setRobustKernel(rk);
-                        rk->setDelta(thHuberMono);
+                                optimizer.addEdge(e);
+                                vpEdgesPanoMono.push_back(e);
+                                vpEdgeKFPanoMono.push_back(pKFi);
+                                vpMapPointEdgePanoMono.push_back(pMP);
+                            }
+                            else
+                            {
+                                EdgeMono* e = new EdgeMono(1);
 
-                        optimizer.addEdge(e);
-                        vpEdgesMono.push_back(e);
-                        vpEdgeKFMono.push_back(pKFi);
-                        vpMapPointEdgeMono.push_back(pMP);
+                                e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+                                e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKFi->mnId)));
+                                e->setMeasurement(obs);
+
+                                // Add here uncertainty
+                                const float unc2 = std::max(pKFi->mpCamera2->uncertainty2(obs), 1e-6f);
+
+                                const float invSigma2 = pKFi->mvInvLevelSigma2[kp.octave]/unc2;
+                                e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+
+                                g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                                e->setRobustKernel(rk);
+                                rk->setDelta(thHuberMono);
+
+                                optimizer.addEdge(e);
+                                vpEdgesMono.push_back(e);
+                                vpEdgeKFMono.push_back(pKFi);
+                                vpMapPointEdgeMono.push_back(pMP);
+                            }
+                        }
                     }
                 }
             }
@@ -3559,7 +3877,7 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
         optimizer.setForceStopFlag(pbStopFlag);
 
     vector<pair<KeyFrame*,MapPoint*> > vToErase;
-    vToErase.reserve(vpEdgesMono.size()+vpEdgesStereo.size());
+    vToErase.reserve(vpEdgesMono.size()+vpEdgesPanoMono.size()+vpEdgesStereo.size());
 
     // Check inlier observations
     // Mono
@@ -3575,6 +3893,25 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
         if((e->chi2()>chi2Mono2 && !bClose) || (e->chi2()>1.5f*chi2Mono2 && bClose) || !e->isDepthPositive())
         {
             KeyFrame* pKFi = vpEdgeKFMono[i];
+            vToErase.push_back(make_pair(pKFi,pMP));
+        }
+    }
+
+    // Equirectangular mono observations.
+    // No positive-depth rejection: a 360-degree camera can validly observe points
+    // on both sides of the conventional pinhole +Z direction.
+    for(size_t i=0, iend=vpEdgesPanoMono.size(); i<iend; i++)
+    {
+        EdgePanoPosePointForInertial* e = vpEdgesPanoMono[i];
+        MapPoint* pMP = vpMapPointEdgePanoMono[i];
+        bool bClose = pMP->mTrackDepth<10.f;
+
+        if(pMP->isBad())
+            continue;
+
+        if((e->chi2()>chi2Mono2 && !bClose) || (e->chi2()>1.5f*chi2Mono2 && bClose))
+        {
+            KeyFrame* pKFi = vpEdgeKFPanoMono[i];
             vToErase.push_back(make_pair(pKFi,pMP));
         }
     }
@@ -3674,7 +4011,7 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
     num_fixedKF = static_cast<int>(lFixedKeyFrames.size());
     num_OptKF = static_cast<int>(vpOptimizableKFs.size() + lpOptVisKFs.size());
     num_MPs = static_cast<int>(lLocalMapPoints.size());
-    num_edges = static_cast<int>(vpEdgesMono.size() + vpEdgesStereo.size()) + nPipeEdges + nInertialEdges;
+    num_edges = static_cast<int>(vpEdgesMono.size() + vpEdgesPanoMono.size() + vpEdgesStereo.size()) + nPipeEdges + nInertialEdges;
 
     pMap->IncreaseChangeIndex();
 }
@@ -5250,14 +5587,20 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
     const int N = pFrame->N;
     const int Nleft = pFrame->Nleft;
     const bool bRight = (Nleft!=-1);
+    const double fallbackCols = std::max(1.0f, pFrame->mnMaxX - pFrame->mnMinX);
+    const double fallbackRows = std::max(1.0f, pFrame->mnMaxY - pFrame->mnMinY);
 
     vector<EdgeMonoOnlyPose*> vpEdgesMono;
+    vector<EdgePanoOnlyPoseForInertial*> vpEdgesPanoMono;
     vector<EdgeStereoOnlyPose*> vpEdgesStereo;
     vector<size_t> vnIndexEdgeMono;
+    vector<size_t> vnIndexEdgePanoMono;
     vector<size_t> vnIndexEdgeStereo;
     vpEdgesMono.reserve(N);
+    vpEdgesPanoMono.reserve(N);
     vpEdgesStereo.reserve(N);
     vnIndexEdgeMono.reserve(N);
+    vnIndexEdgePanoMono.reserve(N);
     vnIndexEdgeStereo.reserve(N);
 
     const float thHuberMono = sqrt(5.991);
@@ -5287,25 +5630,37 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
                     Eigen::Matrix<double,2,1> obs;
                     obs << kpUn.pt.x, kpUn.pt.y;
 
-                    EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),0);
+                    if(IsEquirectCameraForInertial(pFrame->mpCamera))
+                    {
+                        EdgePanoOnlyPoseForInertial* e = MakePanoOnlyPoseEdgeForInertial(
+                            pFrame, pMP, VP, kpUn, 0, pFrame->mpCamera, fallbackCols, fallbackRows, thHuberMono);
 
-                    e->setVertex(0,VP);
-                    e->setMeasurement(obs);
+                        optimizer.addEdge(e);
+                        vpEdgesPanoMono.push_back(e);
+                        vnIndexEdgePanoMono.push_back(i);
+                    }
+                    else
+                    {
+                        EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),0);
 
-                    // Add here uncerteinty
-                    const float unc2 = pFrame->mpCamera->uncertainty2(obs);
+                        e->setVertex(0,VP);
+                        e->setMeasurement(obs);
 
-                    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        // Add here uncerteinty
+                        const float unc2 = pFrame->mpCamera->uncertainty2(obs);
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuberMono);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
 
-                    optimizer.addEdge(e);
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
 
-                    vpEdgesMono.push_back(e);
-                    vnIndexEdgeMono.push_back(i);
+                        optimizer.addEdge(e);
+
+                        vpEdgesMono.push_back(e);
+                        vnIndexEdgeMono.push_back(i);
+                    }
                 }
                 // Stereo observation
                 else if(!bRight)
@@ -5349,25 +5704,38 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
                     Eigen::Matrix<double,2,1> obs;
                     obs << kpUn.pt.x, kpUn.pt.y;
 
-                    EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),1);
+                    GeometricCamera* pRightCam = pFrame->mpCamera2 ? pFrame->mpCamera2 : pFrame->mpCamera;
+                    if(IsEquirectCameraForInertial(pRightCam))
+                    {
+                        EdgePanoOnlyPoseForInertial* e = MakePanoOnlyPoseEdgeForInertial(
+                            pFrame, pMP, VP, kpUn, 1, pRightCam, fallbackCols, fallbackRows, thHuberMono);
 
-                    e->setVertex(0,VP);
-                    e->setMeasurement(obs);
+                        optimizer.addEdge(e);
+                        vpEdgesPanoMono.push_back(e);
+                        vnIndexEdgePanoMono.push_back(i);
+                    }
+                    else
+                    {
+                        EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),1);
 
-                    // Add here uncerteinty
-                    const float unc2 = pFrame->mpCamera->uncertainty2(obs);
+                        e->setVertex(0,VP);
+                        e->setMeasurement(obs);
 
-                    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        // Add here uncerteinty
+                        const float unc2 = pRightCam ? pRightCam->uncertainty2(obs) : 1.0f;
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuberMono);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
 
-                    optimizer.addEdge(e);
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
 
-                    vpEdgesMono.push_back(e);
-                    vnIndexEdgeMono.push_back(i);
+                        optimizer.addEdge(e);
+
+                        vpEdgesMono.push_back(e);
+                        vnIndexEdgeMono.push_back(i);
+                    }
                 }
             }
         }
@@ -5442,7 +5810,7 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
         nInliersStereo = 0;
         float chi2close = 1.5*chi2Mono[it];
 
-        // For monocular observations
+        // For pinhole/fisheye monocular observations
         for(size_t i=0, iend=vpEdgesMono.size(); i<iend; i++)
         {
             EdgeMonoOnlyPose* e = vpEdgesMono[i];
@@ -5458,6 +5826,37 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
             bool bClose = pFrame->mvpMapPoints[idx]->mTrackDepth<10.f;
 
             if((chi2>chi2Mono[it]&&!bClose)||(bClose && chi2>chi2close)||!e->isDepthPositive())
+            {
+                pFrame->mvbOutlier[idx]=true;
+                e->setLevel(1);
+                nBadMono++;
+            }
+            else
+            {
+                pFrame->mvbOutlier[idx]=false;
+                e->setLevel(0);
+                nInliersMono++;
+            }
+
+            if (it==2)
+                e->setRobustKernel(0);
+        }
+
+        // For equirectangular monocular observations: no positive-depth test, seam-aware residual.
+        for(size_t i=0, iend=vpEdgesPanoMono.size(); i<iend; i++)
+        {
+            EdgePanoOnlyPoseForInertial* e = vpEdgesPanoMono[i];
+
+            const size_t idx = vnIndexEdgePanoMono[i];
+
+            if(pFrame->mvbOutlier[idx])
+            {
+                e->computeError();
+            }
+
+            const float chi2 = e->chi2();
+
+            if(chi2>chi2Mono[it])
             {
                 pFrame->mvbOutlier[idx]=true;
                 e->setLevel(1);
@@ -5533,6 +5932,16 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
             else
                 nBad++;
         }
+        for(size_t i=0, iend=vnIndexEdgePanoMono.size(); i<iend; i++)
+        {
+            const size_t idx = vnIndexEdgePanoMono[i];
+            EdgePanoOnlyPoseForInertial* e = vpEdgesPanoMono[i];
+            e->computeError();
+            if (e->chi2()<chi2MonoOut)
+                pFrame->mvbOutlier[idx]=false;
+            else
+                nBad++;
+        }
         for(size_t i=0, iend=vnIndexEdgeStereo.size(); i<iend; i++)
         {
             const size_t idx = vnIndexEdgeStereo[i];
@@ -5565,6 +5974,21 @@ int Optimizer::PoseInertialOptimizationLastKeyFrame(Frame *pFrame, bool bRecInit
         EdgeMonoOnlyPose* e = vpEdgesMono[i];
 
         const size_t idx = vnIndexEdgeMono[i];
+
+        if(!pFrame->mvbOutlier[idx])
+        {
+            H.block<6,6>(0,0) += e->GetHessian();
+            tot_in++;
+        }
+        else
+            tot_out++;
+    }
+
+    for(size_t i=0, iend=vpEdgesPanoMono.size(); i<iend; i++)
+    {
+        EdgePanoOnlyPoseForInertial* e = vpEdgesPanoMono[i];
+
+        const size_t idx = vnIndexEdgePanoMono[i];
 
         if(!pFrame->mvbOutlier[idx])
         {
@@ -5634,14 +6058,20 @@ int Optimizer::PoseInertialOptimizationLastFrame(Frame *pFrame, bool bRecInit)
     const int N = pFrame->N;
     const int Nleft = pFrame->Nleft;
     const bool bRight = (Nleft!=-1);
+    const double fallbackCols = std::max(1.0f, pFrame->mnMaxX - pFrame->mnMinX);
+    const double fallbackRows = std::max(1.0f, pFrame->mnMaxY - pFrame->mnMinY);
 
     vector<EdgeMonoOnlyPose*> vpEdgesMono;
+    vector<EdgePanoOnlyPoseForInertial*> vpEdgesPanoMono;
     vector<EdgeStereoOnlyPose*> vpEdgesStereo;
     vector<size_t> vnIndexEdgeMono;
+    vector<size_t> vnIndexEdgePanoMono;
     vector<size_t> vnIndexEdgeStereo;
     vpEdgesMono.reserve(N);
+    vpEdgesPanoMono.reserve(N);
     vpEdgesStereo.reserve(N);
     vnIndexEdgeMono.reserve(N);
+    vnIndexEdgePanoMono.reserve(N);
     vnIndexEdgeStereo.reserve(N);
 
     const float thHuberMono = sqrt(5.991);
@@ -5670,25 +6100,37 @@ int Optimizer::PoseInertialOptimizationLastFrame(Frame *pFrame, bool bRecInit)
                     Eigen::Matrix<double,2,1> obs;
                     obs << kpUn.pt.x, kpUn.pt.y;
 
-                    EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),0);
+                    if(IsEquirectCameraForInertial(pFrame->mpCamera))
+                    {
+                        EdgePanoOnlyPoseForInertial* e = MakePanoOnlyPoseEdgeForInertial(
+                            pFrame, pMP, VP, kpUn, 0, pFrame->mpCamera, fallbackCols, fallbackRows, thHuberMono);
 
-                    e->setVertex(0,VP);
-                    e->setMeasurement(obs);
+                        optimizer.addEdge(e);
+                        vpEdgesPanoMono.push_back(e);
+                        vnIndexEdgePanoMono.push_back(i);
+                    }
+                    else
+                    {
+                        EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),0);
 
-                    // Add here uncerteinty
-                    const float unc2 = pFrame->mpCamera->uncertainty2(obs);
+                        e->setVertex(0,VP);
+                        e->setMeasurement(obs);
 
-                    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        // Add here uncerteinty
+                        const float unc2 = pFrame->mpCamera->uncertainty2(obs);
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuberMono);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
 
-                    optimizer.addEdge(e);
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
 
-                    vpEdgesMono.push_back(e);
-                    vnIndexEdgeMono.push_back(i);
+                        optimizer.addEdge(e);
+
+                        vpEdgesMono.push_back(e);
+                        vnIndexEdgeMono.push_back(i);
+                    }
                 }
                 // Stereo observation
                 else if(!bRight)
@@ -5732,25 +6174,38 @@ int Optimizer::PoseInertialOptimizationLastFrame(Frame *pFrame, bool bRecInit)
                     Eigen::Matrix<double,2,1> obs;
                     obs << kpUn.pt.x, kpUn.pt.y;
 
-                    EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),1);
+                    GeometricCamera* pRightCam = pFrame->mpCamera2 ? pFrame->mpCamera2 : pFrame->mpCamera;
+                    if(IsEquirectCameraForInertial(pRightCam))
+                    {
+                        EdgePanoOnlyPoseForInertial* e = MakePanoOnlyPoseEdgeForInertial(
+                            pFrame, pMP, VP, kpUn, 1, pRightCam, fallbackCols, fallbackRows, thHuberMono);
 
-                    e->setVertex(0,VP);
-                    e->setMeasurement(obs);
+                        optimizer.addEdge(e);
+                        vpEdgesPanoMono.push_back(e);
+                        vnIndexEdgePanoMono.push_back(i);
+                    }
+                    else
+                    {
+                        EdgeMonoOnlyPose* e = new EdgeMonoOnlyPose(pMP->GetWorldPos(),1);
 
-                    // Add here uncerteinty
-                    const float unc2 = pFrame->mpCamera->uncertainty2(obs);
+                        e->setVertex(0,VP);
+                        e->setMeasurement(obs);
 
-                    const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
-                    e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+                        // Add here uncerteinty
+                        const float unc2 = pRightCam ? pRightCam->uncertainty2(obs) : 1.0f;
 
-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
-                    e->setRobustKernel(rk);
-                    rk->setDelta(thHuberMono);
+                        const float invSigma2 = pFrame->mvInvLevelSigma2[kpUn.octave]/unc2;
+                        e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
 
-                    optimizer.addEdge(e);
+                        g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+                        e->setRobustKernel(rk);
+                        rk->setDelta(thHuberMono);
 
-                    vpEdgesMono.push_back(e);
-                    vnIndexEdgeMono.push_back(i);
+                        optimizer.addEdge(e);
+
+                        vpEdgesMono.push_back(e);
+                        vnIndexEdgeMono.push_back(i);
+                    }
                 }
             }
         }
@@ -5819,7 +6274,7 @@ int Optimizer::PoseInertialOptimizationLastFrame(Frame *pFrame, bool bRecInit)
     // We perform 4 optimizations, after each optimization we classify observation as inlier/outlier
     // At the next optimization, outliers are not included, but at the end they can be classified as inliers again.
     const float chi2Mono[4] = {5.991f, 5.991f, 5.991f, 5.991f};
-const float chi2Stereo[4] = {7.815f, 7.815f, 7.815f, 7.815f};
+    const float chi2Stereo[4] = {7.815f, 7.815f, 7.815f, 7.815f};
     const int its[4]={10,10,10,10};
 
     int nBad=0;
@@ -5871,6 +6326,37 @@ const float chi2Stereo[4] = {7.815f, 7.815f, 7.815f, 7.815f};
             if (it==2)
                 e->setRobustKernel(0);
 
+        }
+
+        // For equirectangular monocular observations: no positive-depth test, seam-aware residual.
+        for(size_t i=0, iend=vpEdgesPanoMono.size(); i<iend; i++)
+        {
+            EdgePanoOnlyPoseForInertial* e = vpEdgesPanoMono[i];
+
+            const size_t idx = vnIndexEdgePanoMono[i];
+
+            if(pFrame->mvbOutlier[idx])
+            {
+                e->computeError();
+            }
+
+            const float chi2 = e->chi2();
+
+            if(chi2>chi2Mono[it])
+            {
+                pFrame->mvbOutlier[idx]=true;
+                e->setLevel(1);
+                nBadMono++;
+            }
+            else
+            {
+                pFrame->mvbOutlier[idx]=false;
+                e->setLevel(0);
+                nInliersMono++;
+            }
+
+            if (it==2)
+                e->setRobustKernel(0);
         }
 
         for(size_t i=0, iend=vpEdgesStereo.size(); i<iend; i++)
@@ -5931,6 +6417,16 @@ const float chi2Stereo[4] = {7.815f, 7.815f, 7.815f, 7.815f};
                 nBad++;
 
         }
+        for(size_t i=0, iend=vnIndexEdgePanoMono.size(); i<iend; i++)
+        {
+            const size_t idx = vnIndexEdgePanoMono[i];
+            EdgePanoOnlyPoseForInertial* e = vpEdgesPanoMono[i];
+            e->computeError();
+            if (e->chi2()<chi2MonoOut)
+                pFrame->mvbOutlier[idx]=false;
+            else
+                nBad++;
+        }
         for(size_t i=0, iend=vnIndexEdgeStereo.size(); i<iend; i++)
         {
             const size_t idx = vnIndexEdgeStereo[i];
@@ -5978,6 +6474,21 @@ const float chi2Stereo[4] = {7.815f, 7.815f, 7.815f, 7.815f};
         EdgeMonoOnlyPose* e = vpEdgesMono[i];
 
         const size_t idx = vnIndexEdgeMono[i];
+
+        if(!pFrame->mvbOutlier[idx])
+        {
+            H.block<6,6>(15,15) += e->GetHessian();
+            tot_in++;
+        }
+        else
+            tot_out++;
+    }
+
+    for(size_t i=0, iend=vpEdgesPanoMono.size(); i<iend; i++)
+    {
+        EdgePanoOnlyPoseForInertial* e = vpEdgesPanoMono[i];
+
+        const size_t idx = vnIndexEdgePanoMono[i];
 
         if(!pFrame->mvbOutlier[idx])
         {

@@ -33,6 +33,7 @@
 #include <algorithm>
 // For std::abs used in readParameter<bool>
 #include <cmath>
+#include <cstdlib>
 
 using namespace std;
 
@@ -651,6 +652,32 @@ namespace ORB_SLAM3 {
 
         arucoID_ = readParameter<string>(fSettings,"Aruco.ID",found,false);
         if(!found) arucoID_.clear();
+
+        // --------------------
+        // fps.debug: enable/disable [Perf] profiler console/CSV output
+        // Default is OFF. Add `fps.debug: 1` in YAML only when profiling is needed.
+        // We intentionally use an environment flag so Tracking.cc and LoopClosing.cc
+        // can read the switch without changing public class headers.
+        // --------------------
+        {
+            bool fpsDebug = false;
+            cv::FileNode n = fSettings["fps.debug"];
+            if(n.empty()) n = fSettings["FPS.debug"]; // tolerate old/capitalized configs
+            if(!n.empty()) {
+                if(n.isInt()) fpsDebug = (n.operator int()) != 0;
+                else if(n.isReal()) fpsDebug = std::abs(n.real()) > 0.0;
+                else if(n.isString()) {
+                    std::string v = n.string();
+                    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+                    fpsDebug = (v == "1" || v == "true" || v == "on" || v == "yes");
+                }
+            }
+#ifdef _WIN32
+            _putenv_s("ORB_FPS_DEBUG", fpsDebug ? "1" : "0");
+#else
+            setenv("ORB_FPS_DEBUG", fpsDebug ? "1" : "0", 1);
+#endif
+        }
 
         // --------------------
         // Preprocessing mask rectangles

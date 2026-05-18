@@ -49,9 +49,20 @@
 #include "MLPnPsolver.h"
 
 #include <Eigen/Sparse>
+#include <cmath>
+#include "GeometricCamera.h"
 
 
 namespace ORB_SLAM3 {
+namespace {
+static inline float WrapPanoResidualU(float du, float width)
+{
+    if(width <= 0.0f || !std::isfinite(width)) return du;
+    du = std::fmod(du + 0.5f * width, width);
+    if(du < 0.0f) du += width;
+    return du - 0.5f * width;
+}
+}
     MLPnPsolver::MLPnPsolver(const Frame &F, const vector<MapPoint *> &vpMapPointMatches):
             mnInliersi(0), mnIterations(0), mnBestInliers(0), N(0), mpCamera(F.mpCamera){
         mvpMapPointMatches = vpMapPointMatches;
@@ -74,10 +85,22 @@ namespace ORB_SLAM3 {
                     mvP2D.push_back(kp.pt);
                     mvSigma2.push_back(F.mvLevelSigma2[kp.octave]);
 
-                    //Bearing vector should be normalized
+                    // Bearing vector. For equirectangular cameras unproject() already
+                    // returns a unit ray on the sphere; never divide by z.
                     cv::Point3f cv_br = mpCamera->unproject(kp.pt);
-                    cv_br /= cv_br.z;
-                    bearingVector_t br(cv_br.x,cv_br.y,cv_br.z);
+                    Eigen::Vector3f br_eig(cv_br.x, cv_br.y, cv_br.z);
+                    if(mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR)
+                    {
+                        const float n = br_eig.norm();
+                        if(n < 1e-8f) continue;
+                        br_eig /= n;
+                    }
+                    else
+                    {
+                        if(std::fabs(br_eig.z()) < 1e-8f) continue;
+                        br_eig /= br_eig.z();
+                    }
+                    bearingVector_t br(br_eig.x(), br_eig.y(), br_eig.z());
                     mvBearingVecs.push_back(br);
 
                     //3D coordinates
@@ -277,6 +300,9 @@ namespace ORB_SLAM3 {
 
             float distX = P2D.x-uv.x;
             float distY = P2D.y-uv.y;
+
+            if(mpCamera && mpCamera->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR && mpCamera->size() >= 1)
+                distX = WrapPanoResidualU(distX, mpCamera->getParameter(0));
 
             float error2 = distX*distX+distY*distY;
 
