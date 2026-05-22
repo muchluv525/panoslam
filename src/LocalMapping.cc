@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <string>
 #include <cctype>
+#include <iomanip>
 
 // Pipe / tunnel scale stabilization (monocular, experimental)
 #include <unordered_set>
@@ -113,6 +114,40 @@ struct PipeScaleState
 
 static std::unordered_map<Map*, PipeScaleState> g_pipeStateByMap;
 
+// Pano VIO initialization guard:
+// ORB-SLAM3's original monocular-inertial initialization resets the active map
+// immediately when the recent KF translation excitation is too small. For
+// equirectangular pipe/tunnel sequences, a few consecutive local KFs can have
+// small visual translation even when tracking is still healthy, so require the
+// small-motion condition to persist for several checks before declaring bad IMU.
+static std::unordered_map<Map*, int> g_imuInitSmallMotionCountByMap;
+
+inline int EnvIntValueLocalMapping(const char* name, const int default_value)
+{
+    const char* v = std::getenv(name);
+    if(!v) return default_value;
+    try
+    {
+        return std::stoi(std::string(v));
+    }
+    catch(...)
+    {
+        return default_value;
+    }
+}
+
+inline int PanoImuSmallMotionResetCount()
+{
+    // Default 10: not a relaxed IMU criterion, only debounces the original
+    // reset decision so one or two near-stationary KF triplets do not kill a map.
+    return std::max(1, EnvIntValueLocalMapping("ORB_PANO_IMU_SMALL_MOTION_RESET_COUNT", 10));
+}
+
+inline int& GetImuInitSmallMotionCount(Map* pMap)
+{
+    return g_imuInitSmallMotionCountByMap[pMap];
+}
+
 inline PipeScaleState& GetPipeState(Map* pMap)
 {
     return g_pipeStateByMap[pMap];
@@ -121,6 +156,7 @@ inline PipeScaleState& GetPipeState(Map* pMap)
 inline void ResetPipeStateAll()
 {
     g_pipeStateByMap.clear();
+    g_imuInitSmallMotionCountByMap.clear();
     PipeOverlayBuffer::Instance().Invalidate();
 }
 
@@ -859,20 +895,61 @@ void LocalMapping::Run()
 
                     if(mbInertial && mpCurrentKeyFrame->GetMap()->isImuInitialized())
                     {
+                        Map* pCurrentMap = mpCurrentKeyFrame->GetMap();
+
                         float dist = (mpCurrentKeyFrame->mPrevKF->GetCameraCenter() - mpCurrentKeyFrame->GetCameraCenter()).norm() +
                                 (mpCurrentKeyFrame->mPrevKF->mPrevKF->GetCameraCenter() - mpCurrentKeyFrame->mPrevKF->GetCameraCenter()).norm();
 
+                        const float dt = mpCurrentKeyFrame->mTimeStamp - mpCurrentKeyFrame->mPrevKF->mTimeStamp;
                         if(dist>0.05)
-                            mTinit += mpCurrentKeyFrame->mTimeStamp - mpCurrentKeyFrame->mPrevKF->mTimeStamp;
-                        if(!mpCurrentKeyFrame->GetMap()->GetIniertialBA2())
+                            mTinit += dt;
+
+                        if(!pCurrentMap->GetIniertialBA2())
                         {
+                            int &nSmallMotionCount = GetImuInitSmallMotionCount(pCurrentMap);
+                            const int nSmallMotionResetCount = PanoImuSmallMotionResetCount();
+
                             if((mTinit<10.f) && (dist<0.02))
                             {
-                                cout << "Not enough motion for initializing. Reseting..." << endl;
-                                unique_lock<mutex> lock(mMutexReset);
-                                mbResetRequestedActiveMap = true;
-                                mpMapToReset = mpCurrentKeyFrame->GetMap();
-                                mbBadImu = true;
+                                ++nSmallMotionCount;
+
+                                cout << fixed << setprecision(6)
+                                     << "[IMU-INIT-MOTION-WARN] "
+                                     << "KF=" << mpCurrentKeyFrame->mnId
+                                     << " t=" << mpCurrentKeyFrame->mTimeStamp
+                                     << " dist=" << dist
+                                     << " dt=" << dt
+                                     << " mTinit=" << mTinit
+                                     << " smallCount=" << nSmallMotionCount
+                                     << " resetCount=" << nSmallMotionResetCount
+                                     << " BA1=" << pCurrentMap->GetIniertialBA1()
+                                     << " BA2=" << pCurrentMap->GetIniertialBA2()
+                                     << " imuInit=" << pCurrentMap->isImuInitialized()
+                                     << endl;
+
+                                if(nSmallMotionCount >= nSmallMotionResetCount)
+                                {
+                                    cout << "Not enough motion for initializing. Reseting..." << endl;
+                                    unique_lock<mutex> lock(mMutexReset);
+                                    mbResetRequestedActiveMap = true;
+                                    mpMapToReset = pCurrentMap;
+                                    mbBadImu = true;
+                                }
+                            }
+                            else
+                            {
+                                if(nSmallMotionCount > 0)
+                                {
+                                    cout << fixed << setprecision(6)
+                                         << "[IMU-INIT-MOTION-RECOVER] "
+                                         << "KF=" << mpCurrentKeyFrame->mnId
+                                         << " t=" << mpCurrentKeyFrame->mTimeStamp
+                                         << " dist=" << dist
+                                         << " mTinit=" << mTinit
+                                         << " smallCount=" << nSmallMotionCount
+                                         << endl;
+                                }
+                                nSmallMotionCount = 0;
                             }
                         }
 
@@ -2604,12 +2681,24 @@ void LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
             mpTracker->UpdateFrameIMU(mScale, vpKF[0]->GetImuBias(), mpCurrentKeyFrame);
         }
 
-        // Check if initialization OK
+        // Check if initialization OK.
+        // ORB-SLAM3 originally marks only the KFs used in the current IMU
+        // initialization window. In pano VIO, older KFs in the active map can
+        // still enter later ScaleRefinement/GBA traversal, producing
+        // "KF x not set to inertial!!" and weakening the inertial chain.
+        // Once initialization succeeds, mark every KF in the active map as
+        // inertial. Edges still require valid preintegration, so this does not
+        // invent IMU measurements; it only keeps the pose/velocity/bias state
+        // consistent for all KFs belonging to this inertial map.
         if (!mpAtlas->isImuInitialized())
-            for (int i = 0; i < N; i++) {
-                KeyFrame *pKF2 = vpKF[i];
-                pKF2->bImu = true;
+        {
+            const std::vector<KeyFrame*> vpAllKFs = mpAtlas->GetCurrentMap()->GetAllKeyFrames();
+            for(KeyFrame* pKF2 : vpAllKFs)
+            {
+                if(pKF2 && !pKF2->isBad())
+                    pKF2->bImu = true;
             }
+        }
     }
 
     mpTracker->UpdateFrameIMU(1.0,vpKF[0]->GetImuBias(),mpCurrentKeyFrame);

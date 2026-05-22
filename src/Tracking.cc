@@ -4000,8 +4000,24 @@ void Tracking::CreateNewKeyFrame()
 
     KeyFrame* pKF = new KeyFrame(mCurrentFrame,mpAtlas->GetCurrentMap(),mpKeyFrameDB);
 
-    if(mpAtlas->isImuInitialized()) //  || mpLocalMapper->IsInitializing())
+    // Original ORB-SLAM3 only marks new keyframes as inertial after the map has
+    // completed IMU initialization. In pano VIO this can leave the initialization
+    // window with visual-only KFs, causing messages like "KF x not set to inertial"
+    // during LocalInertialBA/GBA and making the IMU chain fragile.
+    // For IMU sensors, mark a KF inertial whenever it actually carries a valid
+    // preintegrated measurement from the previous KF. This does not enable visual
+    // fallback; it only preserves the IMU factor chain needed for initialization.
+    if(mSensor == System::IMU_MONOCULAR ||
+       mSensor == System::IMU_STEREO ||
+       mSensor == System::IMU_RGBD)
+    {
+        if(pKF->mpImuPreintegrated)
+            pKF->bImu = true;
+    }
+    else if(mpAtlas->isImuInitialized()) //  || mpLocalMapper->IsInitializing())
+    {
         pKF->bImu = true;
+    }
 
     pKF->SetNewBias(mCurrentFrame.mImuBias);
     mpReferenceKF = pKF;

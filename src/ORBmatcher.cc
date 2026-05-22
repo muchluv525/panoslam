@@ -28,13 +28,17 @@
 #include<stdint-gcc.h>
 
 #include <cmath>
+#include <cstdlib>
+#include <string>
+#include <algorithm>
+#include <cctype>
 
 using namespace std;
 
 namespace ORB_SLAM3
 {
     // --- Equirectangular seam helpers (stella-vslam aligned: u is periodic) ---
-    static inline bool IsEquirect(const GeometricCamera* cam) {
+    static inline bool IsEquirect(GeometricCamera* cam) {
         return cam && cam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR;
     }
     static inline float WrapU(float u, float width) {
@@ -50,6 +54,61 @@ namespace ORB_SLAM3
         float du = std::fabs(u1 - u2);
         if (du > 0.5f * width) du = width - du;
         return du;
+    }
+
+    static inline float EnvFloatValue(const char* name, float default_value) {
+        const char* v = std::getenv(name);
+        if(!v) return default_value;
+        try { return std::stof(std::string(v)); }
+        catch(...) { return default_value; }
+    }
+
+    static inline bool EnvFlagValue(const char* name, bool default_value) {
+        const char* v = std::getenv(name);
+        if(!v) return default_value;
+        std::string s(v);
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+        if(s == "1" || s == "true" || s == "on" || s == "yes") return true;
+        if(s == "0" || s == "false" || s == "off" || s == "no") return false;
+        return default_value;
+    }
+
+    static inline float PanoBearingGateDeg() {
+        // Default 3 degrees. Use 0 or negative to disable.
+        // Example: ORB_PANO_BEARING_GATE_DEG=2.0 ./Examples/Monocular/mono_...
+        return EnvFloatValue("ORB_PANO_BEARING_GATE_DEG", 3.0f);
+    }
+
+    static inline bool PanoDisableOrientationHist() {
+        // ERP local patch orientation is less stable during sharp yaw/turning.
+        // Default ON for pano only. Set ORB_PANO_DISABLE_ORI_HIST=0 to restore original behavior.
+        return EnvFlagValue("ORB_PANO_DISABLE_ORI_HIST", true);
+    }
+
+    static inline bool PanoBearingGatePass(GeometricCamera* cam,
+                                           const cv::Point2f& predicted_uv,
+                                           const cv::Point2f& candidate_uv,
+                                           const float gate_deg) {
+        if(!IsEquirect(cam)) return true;
+        if(gate_deg <= 0.0f || !std::isfinite(gate_deg)) return true;
+
+        const cv::Point3f bp_cv = cam->unproject(predicted_uv);
+        const cv::Point3f bc_cv = cam->unproject(candidate_uv);
+
+        Eigen::Vector3f bp(bp_cv.x, bp_cv.y, bp_cv.z);
+        Eigen::Vector3f bc(bc_cv.x, bc_cv.y, bc_cv.z);
+
+        const float np = bp.norm();
+        const float nc = bc.norm();
+        if(np < 1e-8f || nc < 1e-8f) return false;
+        bp /= np;
+        bc /= nc;
+
+        float c = bp.dot(bc);
+        c = std::max(-1.0f, std::min(1.0f, c));
+        const float ang_deg = std::acos(c) * 180.0f / static_cast<float>(M_PI);
+        return ang_deg <= gate_deg;
     }
 
 
@@ -69,6 +128,7 @@ int ORBmatcher::SearchByProjection(Frame &F, const vector<MapPoint*> &vpMapPoint
     const bool bFactor = th!=1.0f;
     const bool isPano = IsEquirect(F.mpCamera);
     const float imgW  = (F.mnMaxX - F.mnMinX);
+    const float panoBearingGateDeg = isPano ? PanoBearingGateDeg() : 0.0f;
 
     for(size_t iMP=0; iMP<vpMapPoints.size(); iMP++)
     {
@@ -147,6 +207,16 @@ int ORBmatcher::SearchByProjection(Frame &F, const vector<MapPoint*> &vpMapPoint
                             if(er>r*F.mvScaleFactors[nPredictedLevel])
                                 continue;
                         }
+                    }
+                    else
+                    {
+                        const cv::Point2f predPt(WrapUInBounds(pMP->mTrackProjX, F.mnMinX, F.mnMaxX),
+                                                 pMP->mTrackProjY);
+                        const cv::KeyPoint& kpCand = (F.Nleft == -1) ? F.mvKeysUn[idx]
+                                                                     : (idx < F.Nleft) ? F.mvKeys[idx]
+                                                                                       : F.mvKeysRight[idx - F.Nleft];
+                        if(!PanoBearingGatePass(F.mpCamera, predPt, kpCand.pt, panoBearingGateDeg))
+                            continue;
                     }
 
                     const cv::Mat &d = F.mDescriptors.row(idx);
@@ -1768,6 +1838,10 @@ if(!pKF1->IsInImage(u,v))
     {
         int nmatches = 0;
 
+        const bool isPanoCurrent = IsEquirect(CurrentFrame.mpCamera);
+        const float panoBearingGateDeg = isPanoCurrent ? PanoBearingGateDeg() : 0.0f;
+        const bool useOrientationHist = mbCheckOrientation && !(isPanoCurrent && PanoDisableOrientationHist());
+
         // Rotation Histogram (to check rotation consistency)
         vector<int> rotHist[HISTO_LENGTH];
         for(int i=0;i<HISTO_LENGTH;i++)
@@ -1798,13 +1872,13 @@ if(!pKF1->IsInImage(u,v))
                     const float yc = x3Dc(1);
                     const float invzc = 1.0/x3Dc(2);
 
-                    if(!IsEquirect(CurrentFrame.mpCamera) && invzc<0)
+                    if(!isPanoCurrent && invzc<0)
                         continue;
 
                     Eigen::Vector2f uv = CurrentFrame.mpCamera->project(x3Dc);
-                    if(IsEquirect(CurrentFrame.mpCamera)) uv(0) = WrapUInBounds(uv(0), CurrentFrame.mnMinX, CurrentFrame.mnMaxX);
+                    if(isPanoCurrent) uv(0) = WrapUInBounds(uv(0), CurrentFrame.mnMinX, CurrentFrame.mnMaxX);
 
-                    if(!IsEquirect(CurrentFrame.mpCamera) && (uv(0)<CurrentFrame.mnMinX || uv(0)>CurrentFrame.mnMaxX))
+                    if(!isPanoCurrent && (uv(0)<CurrentFrame.mnMinX || uv(0)>CurrentFrame.mnMaxX))
                         continue;
                     if(uv(1)<CurrentFrame.mnMinY || uv(1)>CurrentFrame.mnMaxY)
                         continue;
@@ -1840,11 +1914,20 @@ if(!pKF1->IsInImage(u,v))
                             if(CurrentFrame.mvpMapPoints[i2]->Observations()>0)
                                 continue;
 
-                        if(!IsEquirect(CurrentFrame.mpCamera) && CurrentFrame.Nleft == -1 && CurrentFrame.mvuRight[i2]>0)
+                        if(!isPanoCurrent && CurrentFrame.Nleft == -1 && CurrentFrame.mvuRight[i2]>0)
                         {
                             const float ur = uv(0) - CurrentFrame.mbf*invzc;
                             const float er = fabs(ur - CurrentFrame.mvuRight[i2]);
                             if(er>radius)
+                                continue;
+                        }
+                        else if(isPanoCurrent)
+                        {
+                            const cv::Point2f predPt(uv(0), uv(1));
+                            const cv::KeyPoint& kpCand = (CurrentFrame.Nleft == -1) ? CurrentFrame.mvKeysUn[i2]
+                                                                                   : (i2 < CurrentFrame.Nleft) ? CurrentFrame.mvKeys[i2]
+                                                                                                                : CurrentFrame.mvKeysRight[i2 - CurrentFrame.Nleft];
+                            if(!PanoBearingGatePass(CurrentFrame.mpCamera, predPt, kpCand.pt, panoBearingGateDeg))
                                 continue;
                         }
 
@@ -1864,7 +1947,7 @@ if(!pKF1->IsInImage(u,v))
                         CurrentFrame.mvpMapPoints[bestIdx2]=pMP;
                         nmatches++;
 
-                        if(mbCheckOrientation)
+                        if(useOrientationHist)
                         {
                             cv::KeyPoint kpLF = (LastFrame.Nleft == -1) ? LastFrame.mvKeysUn[i]
                                                                         : (i < LastFrame.Nleft) ? LastFrame.mvKeys[i]
@@ -1929,7 +2012,7 @@ if(!pKF1->IsInImage(u,v))
                         {
                             CurrentFrame.mvpMapPoints[bestIdx2 + CurrentFrame.Nleft]=pMP;
                             nmatches++;
-                            if(mbCheckOrientation)
+                            if(useOrientationHist)
                             {
                                 cv::KeyPoint kpLF = (LastFrame.Nleft == -1) ? LastFrame.mvKeysUn[i]
                                                                             : (i < LastFrame.Nleft) ? LastFrame.mvKeys[i]
@@ -1954,7 +2037,7 @@ if(!pKF1->IsInImage(u,v))
         }
 
         //Apply rotation consistency
-        if(mbCheckOrientation)
+        if(useOrientationHist)
         {
             int ind1=-1;
             int ind2=-1;
