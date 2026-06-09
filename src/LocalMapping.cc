@@ -55,8 +55,6 @@ namespace
 // --------------------
 // Pipe / tunnel helpers (experimental)
 // --------------------
-static constexpr int kPipeDebugLogs = 1;
-
 inline bool IsPipeRadiusBAEnabledByEnv()
 {
     const char* v = std::getenv("ORB_PIPE_BA");
@@ -114,40 +112,6 @@ struct PipeScaleState
 
 static std::unordered_map<Map*, PipeScaleState> g_pipeStateByMap;
 
-// Pano VIO initialization guard:
-// ORB-SLAM3's original monocular-inertial initialization resets the active map
-// immediately when the recent KF translation excitation is too small. For
-// equirectangular pipe/tunnel sequences, a few consecutive local KFs can have
-// small visual translation even when tracking is still healthy, so require the
-// small-motion condition to persist for several checks before declaring bad IMU.
-static std::unordered_map<Map*, int> g_imuInitSmallMotionCountByMap;
-
-inline int EnvIntValueLocalMapping(const char* name, const int default_value)
-{
-    const char* v = std::getenv(name);
-    if(!v) return default_value;
-    try
-    {
-        return std::stoi(std::string(v));
-    }
-    catch(...)
-    {
-        return default_value;
-    }
-}
-
-inline int PanoImuSmallMotionResetCount()
-{
-    // Default 10: not a relaxed IMU criterion, only debounces the original
-    // reset decision so one or two near-stationary KF triplets do not kill a map.
-    return std::max(1, EnvIntValueLocalMapping("ORB_PANO_IMU_SMALL_MOTION_RESET_COUNT", 10));
-}
-
-inline int& GetImuInitSmallMotionCount(Map* pMap)
-{
-    return g_imuInitSmallMotionCountByMap[pMap];
-}
-
 inline PipeScaleState& GetPipeState(Map* pMap)
 {
     return g_pipeStateByMap[pMap];
@@ -156,7 +120,6 @@ inline PipeScaleState& GetPipeState(Map* pMap)
 inline void ResetPipeStateAll()
 {
     g_pipeStateByMap.clear();
-    g_imuInitSmallMotionCountByMap.clear();
     PipeOverlayBuffer::Instance().Invalidate();
 }
 
@@ -906,50 +869,26 @@ void LocalMapping::Run()
 
                         if(!pCurrentMap->GetIniertialBA2())
                         {
-                            int &nSmallMotionCount = GetImuInitSmallMotionCount(pCurrentMap);
-                            const int nSmallMotionResetCount = PanoImuSmallMotionResetCount();
-
                             if((mTinit<10.f) && (dist<0.02))
                             {
-                                ++nSmallMotionCount;
-
                                 cout << fixed << setprecision(6)
-                                     << "[IMU-INIT-MOTION-WARN] "
-                                     << "KF=" << mpCurrentKeyFrame->mnId
-                                     << " t=" << mpCurrentKeyFrame->mTimeStamp
-                                     << " dist=" << dist
-                                     << " dt=" << dt
-                                     << " mTinit=" << mTinit
-                                     << " smallCount=" << nSmallMotionCount
-                                     << " resetCount=" << nSmallMotionResetCount
-                                     << " BA1=" << pCurrentMap->GetIniertialBA1()
-                                     << " BA2=" << pCurrentMap->GetIniertialBA2()
-                                     << " imuInit=" << pCurrentMap->isImuInitialized()
-                                     << endl;
-
-                                if(nSmallMotionCount >= nSmallMotionResetCount)
-                                {
-                                    cout << "Not enough motion for initializing. Reseting..." << endl;
-                                    unique_lock<mutex> lock(mMutexReset);
-                                    mbResetRequestedActiveMap = true;
-                                    mpMapToReset = pCurrentMap;
-                                    mbBadImu = true;
-                                }
-                            }
-                            else
-                            {
-                                if(nSmallMotionCount > 0)
-                                {
-                                    cout << fixed << setprecision(6)
-                                         << "[IMU-INIT-MOTION-RECOVER] "
-                                         << "KF=" << mpCurrentKeyFrame->mnId
-                                         << " t=" << mpCurrentKeyFrame->mTimeStamp
-                                         << " dist=" << dist
-                                         << " mTinit=" << mTinit
-                                         << " smallCount=" << nSmallMotionCount
-                                         << endl;
-                                }
-                                nSmallMotionCount = 0;
+                                        << "[IMU-INIT-RESET] "
+                                        << "KF=" << mpCurrentKeyFrame->mnId
+                                        << " FrameId=" << mpCurrentKeyFrame->mnFrameId
+                                        << " t=" << mpCurrentKeyFrame->mTimeStamp
+                                        << " dist=" << dist
+                                        << " mTinit=" << mTinit
+                                        << " prevKF=" << mpCurrentKeyFrame->mPrevKF->mnId
+                                        << " prevPrevKF=" << mpCurrentKeyFrame->mPrevKF->mPrevKF->mnId
+                                        << " imuInit=" << mpCurrentKeyFrame->GetMap()->isImuInitialized()
+                                        << " BA1=" << mpCurrentKeyFrame->GetMap()->GetIniertialBA1()
+                                        << " BA2=" << mpCurrentKeyFrame->GetMap()->GetIniertialBA2()
+                                        << endl;    
+                                cout << "Not enough motion for initializing. Reseting..." << endl;
+                                unique_lock<mutex> lock(mMutexReset);
+                                mbResetRequestedActiveMap = true;
+                                mpMapToReset = pCurrentMap;
+                                mbBadImu = true;
                             }
                         }
 
@@ -1031,14 +970,6 @@ void LocalMapping::Run()
                                         pst.init_r_prev = sec_pre.r_est;
                                         pst.init_axis_prev = pipeAxisUnit;
 
-                                        if(kPipeDebugLogs)
-                                            std::cout << "[PipeScale] init-cand: KF=" << mpCurrentKeyFrame->mnId
-                                                      << " r=" << sec_pre.r_est
-                                                      << " pts=" << sec_pre.n
-                                                      << " rmse=" << sec_pre.fit_rmse
-                                                      << " streak=" << pst.init_count
-                                                      << std::endl;
-
                                         if(pst.init_count >= kPipeInitConsecutive)
                                         {
                                             pst.initialized = true;
@@ -1047,13 +978,6 @@ void LocalMapping::Run()
                                             pst.has_last_good_axis = true;
                                             pst.last_good_axis = pipeAxisUnit;
                                             pst.init_count = 0;
-
-                                            if(kPipeDebugLogs)
-                                                std::cout << "[PipeScale] init: KF=" << mpCurrentKeyFrame->mnId
-                                                          << " r_ref=" << pst.r_ref
-                                                          << " pts=" << sec_pre.n
-                                                          << " rmse=" << sec_pre.fit_rmse
-                                                          << std::endl;
                                         }
                                     }
                                 }
@@ -1083,26 +1007,8 @@ void LocalMapping::Run()
                                     gate = passAxis && passR && passCov;
                                 }
 
-                                const bool cycle_dbg = ORB_SLAM3::cycle::DebugEnabled();
 
                                 // ---- 在这里加一行“总览日志”（不管过不过都打印一次） ----
-                                if(cycle_dbg)
-                                {
-                                std::cout << "[PipeGate] KF=" << mpCurrentKeyFrame->mnId
-                                        << " secValid=" << (sec_pre.valid ? 1 : 0)
-                                        << " refInit=" << (pst.initialized ? 1 : 0)
-                                        << " n_pre=" << sec_pre.n
-                                        << " rmse=" << sec_pre.fit_rmse
-                                        << " r_ref=" << pst.r_ref
-                                        << " r_pre=" << sec_pre.r_est
-                                        << " axisCos=" << axisCos << " passAxis=" << (passAxis?1:0)
-                                        << " maxGapDeg=" << maxGapDeg << " passCov=" << (passCov?1:0)
-                                        << " passR=" << (passR?1:0)
-                                        << " gate=" << (gate?1:0)
-                                        << std::endl;
-                                }
-
-
                                 // Push pre-BA overlay (r_est only)
                                 if(sec_pre.valid)
                                 {
@@ -1118,16 +1024,6 @@ void LocalMapping::Run()
                                 if(gate && !sec_pre.mps.empty())
                                 {
                                     const float sigma = 0.02f * pst.r_ref;
-
-                                    if(cycle_dbg)
-                                    {
-                                    std::cout << "[Pipe] enable constraint"
-                                            << " KF=" << mpCurrentKeyFrame->mnId
-                                            << " sigma=" << sigma
-                                            << " pts=" << sec_pre.mps.size()
-                                            << std::endl;
-                                    }
-
                                     ORB_SLAM3::SetPipeBAConstraint(sec_pre.circle_center_w, pipeAxisUnit, pst.r_ref, sec_pre.mps, sigma);
                                     bPipeConstraintEnabled = true;
 
@@ -1137,33 +1033,6 @@ void LocalMapping::Run()
                                 }
                                 else
                                 {
-                                    if(cycle_dbg)
-                                    {
-                                    std::cout << "[Pipe] DISABLE constraint"
-                                            << " KF=" << mpCurrentKeyFrame->mnId
-                                            << " gate=" << (gate?1:0)
-                                            << " mpsEmpty=" << (sec_pre.mps.empty()?1:0)
-                                            << std::endl;
-                                    }
-                                }
-
-                                if(cycle_dbg)
-                                {
-                                // Minimal log (pre-BA)
-                                static std::ofstream ofsAxis;
-                                static bool axisFileInited = false;
-                                if(!axisFileInited)
-                                {
-                                    ofsAxis.open(ORB_SLAM3::cycle::PipeAxisKFCsvPath().c_str(), std::ios::out);
-                                    ofsAxis << "kf_id,ax,ay,az,r_ref,r_pre,rmse_pre,n_pre,axis_cos,max_gap_deg,gate,ref_inited\n";
-                                    axisFileInited = true;
-                                }
-                                ofsAxis << mpCurrentKeyFrame->mnId << ","
-                                        << pipeAxisUnit.x() << "," << pipeAxisUnit.y() << "," << pipeAxisUnit.z() << ","
-                                        << pst.r_ref << "," << sec_pre.r_est << ","
-                                        << sec_pre.fit_rmse << "," << sec_pre.n << ","
-                                        << axisCos << "," << maxGapDeg << ","
-                                        << (gate ? 1 : 0) << "," << (pst.initialized ? 1 : 0) << "\n";
                                 }
 }
                         }
@@ -1282,14 +1151,6 @@ void LocalMapping::Run()
                                         pst.init_r_prev = sec_pre.r_est;
                                         pst.init_axis_prev = pipeAxisUnit;
 
-                                        if(kPipeDebugLogs)
-                                            std::cout << "[PipeScale] init-cand: KF=" << mpCurrentKeyFrame->mnId
-                                                      << " r=" << sec_pre.r_est
-                                                      << " pts=" << sec_pre.n
-                                                      << " rmse=" << sec_pre.fit_rmse
-                                                      << " streak=" << pst.init_count
-                                                      << std::endl;
-
                                         if(pst.init_count >= kPipeInitConsecutive)
                                         {
                                             pst.initialized = true;
@@ -1298,13 +1159,6 @@ void LocalMapping::Run()
                                             pst.has_last_good_axis = true;
                                             pst.last_good_axis = pipeAxisUnit;
                                             pst.init_count = 0;
-
-                                            if(kPipeDebugLogs)
-                                                std::cout << "[PipeScale] init: KF=" << mpCurrentKeyFrame->mnId
-                                                          << " r_ref=" << pst.r_ref
-                                                          << " pts=" << sec_pre.n
-                                                          << " rmse=" << sec_pre.fit_rmse
-                                                          << std::endl;
                                         }
                                     }
                                 }
@@ -1334,26 +1188,8 @@ void LocalMapping::Run()
                                     gate = passAxis && passR && passCov;
                                 }
 
-                                const bool cycle_dbg = ORB_SLAM3::cycle::DebugEnabled();
 
                                 // ---- 在这里加一行“总览日志”（不管过不过都打印一次） ----
-                                if(cycle_dbg)
-                                {
-                                std::cout << "[PipeGate] KF=" << mpCurrentKeyFrame->mnId
-                                        << " secValid=" << (sec_pre.valid ? 1 : 0)
-                                        << " refInit=" << (pst.initialized ? 1 : 0)
-                                        << " n_pre=" << sec_pre.n
-                                        << " rmse=" << sec_pre.fit_rmse
-                                        << " r_ref=" << pst.r_ref
-                                        << " r_pre=" << sec_pre.r_est
-                                        << " axisCos=" << axisCos << " passAxis=" << (passAxis?1:0)
-                                        << " maxGapDeg=" << maxGapDeg << " passCov=" << (passCov?1:0)
-                                        << " passR=" << (passR?1:0)
-                                        << " gate=" << (gate?1:0)
-                                        << std::endl;
-                                }
-
-
                                 // Push pre-BA overlay (r_est only)
                                 if(sec_pre.valid)
                                 {
@@ -1369,16 +1205,6 @@ void LocalMapping::Run()
                                 if(gate && !sec_pre.mps.empty())
                                 {
                                     const float sigma = 0.02f * pst.r_ref;
-
-                                    if(cycle_dbg)
-                                    {
-                                    std::cout << "[Pipe] enable constraint"
-                                            << " KF=" << mpCurrentKeyFrame->mnId
-                                            << " sigma=" << sigma
-                                            << " pts=" << sec_pre.mps.size()
-                                            << std::endl;
-                                    }
-
                                     ORB_SLAM3::SetPipeBAConstraint(sec_pre.circle_center_w, pipeAxisUnit, pst.r_ref, sec_pre.mps, sigma);
                                     bPipeConstraintEnabled = true;
 
@@ -1388,33 +1214,6 @@ void LocalMapping::Run()
                                 }
                                 else
                                 {
-                                    if(cycle_dbg)
-                                    {
-                                    std::cout << "[Pipe] DISABLE constraint"
-                                            << " KF=" << mpCurrentKeyFrame->mnId
-                                            << " gate=" << (gate?1:0)
-                                            << " mpsEmpty=" << (sec_pre.mps.empty()?1:0)
-                                            << std::endl;
-                                    }
-                                }
-
-                                if(cycle_dbg)
-                                {
-                                // Minimal log (pre-BA)
-                                static std::ofstream ofsAxis;
-                                static bool axisFileInited = false;
-                                if(!axisFileInited)
-                                {
-                                    ofsAxis.open(ORB_SLAM3::cycle::PipeAxisKFCsvPath().c_str(), std::ios::out);
-                                    ofsAxis << "kf_id,ax,ay,az,r_ref,r_pre,rmse_pre,n_pre,axis_cos,max_gap_deg,gate,ref_inited\n";
-                                    axisFileInited = true;
-                                }
-                                ofsAxis << mpCurrentKeyFrame->mnId << ","
-                                        << pipeAxisUnit.x() << "," << pipeAxisUnit.y() << "," << pipeAxisUnit.z() << ","
-                                        << pst.r_ref << "," << sec_pre.r_est << ","
-                                        << sec_pre.fit_rmse << "," << sec_pre.n << ","
-                                        << axisCos << "," << maxGapDeg << ","
-                                        << (gate ? 1 : 0) << "," << (pst.initialized ? 1 : 0) << "\n";
                                 }
 }
                         }

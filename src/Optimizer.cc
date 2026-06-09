@@ -15,8 +15,6 @@
 * You should have received a copy of the GNU General Public License along with ORB-SLAM3.
 * If not, see <http://www.gnu.org/licenses/>.
 */
-// git test
-
 #include "Optimizer.h"
 #include "CycleDebug.h"
 
@@ -1977,7 +1975,7 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
     int nPoints = 0;
     int nEdges = 0;
 
-    // ---- Pipe debug counters (LocalBA) ----
+    // ---- Pipe radius constraint edges (LocalBA) ----
     int nPipeEdges = 0;
     std::vector<EdgePipeRadiusPosePoint*> vpPipeEdges;
     if(usePipeRadiusConstraint) vpPipeEdges.reserve(pipeMPSet.size());
@@ -2213,37 +2211,8 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
         if(*pbStopFlag)
             return;
 
-    // ---- Pipe debug (LocalBA) ----
-    auto MeanAbsPipeError = [&](const std::vector<EdgePipeRadiusPosePoint*>& edges)->double
-    {
-        if(edges.empty()) return 0.0;
-        double s = 0.0;
-        for(auto* e : edges)
-        {
-            e->computeError();
-            s += std::fabs(e->error()(0));
-        }
-        return s / (double)edges.size();
-    };
-
-    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
-    {
-        std::cout << "[PipeBA] edges=" << nPipeEdges
-                  << " r_ref=" << pipeRref
-                  << " sigma=" << pipeSigma
-                  << " delta=" << (0.10*pipeRref)
-                  << " mean|e|_pre=" << MeanAbsPipeError(vpPipeEdges)
-                  << std::endl;
-    }
-
     optimizer.initializeOptimization();
     optimizer.optimize(10);
-
-    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
-    {
-        std::cout << "[PipeBA] mean|e|_post=" << MeanAbsPipeError(vpPipeEdges)
-                  << std::endl;
-    }
 
     vector<pair<KeyFrame*,MapPoint*> > vToErase;
     vToErase.reserve(vpEdgesMono.size()+vpEdgesBody.size()+vpEdgesStereo.size());
@@ -3612,22 +3581,9 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
 
     const unsigned long iniMPid = maxKFid*5;
 
-    // ---- Pipe debug counters (LocalInertialBA) ----
     int nPipeEdges = 0;
     std::vector<EdgePipeRadiusPoint*> vpPipeEdges;
     if(usePipeRadiusConstraint) vpPipeEdges.reserve(pipeMPSet.size());
-
-    auto MeanAbsPipeErrorInertial = [&](const std::vector<EdgePipeRadiusPoint*>& edges)->double
-    {
-        if(edges.empty()) return 0.0;
-        double s = 0.0;
-        for(auto* e : edges)
-        {
-            e->computeError();
-            s += std::fabs(e->error()(0));
-        }
-        return s / (double)edges.size();
-    };
 
     map<int,int> mVisEdges;
     for(int i=0;i<N;i++)
@@ -3855,24 +3811,10 @@ void Optimizer::LocalInertialBA(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int&
     optimizer.initializeOptimization();
     optimizer.computeActiveErrors();
 
-    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
-    {
-        std::cout << "[PipeIBA] edges=" << nPipeEdges
-                  << " r_ref=" << pipeRref
-                  << " sigma=" << pipeSigma
-                  << " mean|e|_pre=" << MeanAbsPipeErrorInertial(vpPipeEdges)
-                  << std::endl;
-    }
-
     float err = optimizer.activeRobustChi2();
     optimizer.optimize(opt_it); // Originally to 2
     float err_end = optimizer.activeRobustChi2();
 
-    if(usePipeRadiusConstraint && ORB_SLAM3::cycle::DebugEnabled())
-    {
-        std::cout << "[PipeIBA] mean|e|_post=" << MeanAbsPipeErrorInertial(vpPipeEdges)
-                  << std::endl;
-    }
     if(pbStopFlag)
         optimizer.setForceStopFlag(pbStopFlag);
 

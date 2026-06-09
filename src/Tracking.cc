@@ -56,210 +56,6 @@ namespace ORB_SLAM3
 
 namespace
 {
-// -----------------------------------------------------------------------------
-// Pano + IMU debug helpers
-// -----------------------------------------------------------------------------
-// These helpers are intentionally local to Tracking.cc so this replacement file
-// does not require changing LocalMapping.h / Tracking.h.
-//
-// Environment controls:
-//   ORB_PANO_KEEP_RECENT_IMU_MAP=1  default: 1
-//       For equirectangular IMU_MONOCULAR debug, do not reset the active map
-//       only because BA2 has not finished yet. The state still becomes
-//       RECENTLY_LOST, so the tracker can try to recover.
-//
-//   ORB_PANO_IMU_MIN_INLIERS_AFTER_INIT=10  default: 10
-//       TrackLocalMap() inlier threshold for equirectangular IMU_MONOCULAR
-//       after IMU initialization. Original ORB-SLAM3 value is 15.
-//
-//   ORB_PANO_IMU_MIN_INLIERS_BEFORE_INIT=30 default: 30
-//       TrackLocalMap() inlier threshold for equirectangular IMU_MONOCULAR
-//       before IMU initialization. Original ORB-SLAM3 value is 50.
-static inline bool EnvFlagEnabled(const char* name, bool default_value)
-{
-    const char* v = std::getenv(name);
-    if(!v) return default_value;
-
-    std::string s(v);
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
-
-    if(s == "1" || s == "true" || s == "on" || s == "yes") return true;
-    if(s == "0" || s == "false" || s == "off" || s == "no") return false;
-    return default_value;
-}
-
-static inline int EnvIntValue(const char* name, int default_value)
-{
-    const char* v = std::getenv(name);
-    if(!v) return default_value;
-    try
-    {
-        return std::stoi(std::string(v));
-    }
-    catch(...)
-    {
-        return default_value;
-    }
-}
-
-static inline bool IsImuSensor(const int sensor)
-{
-    return sensor == System::IMU_MONOCULAR ||
-           sensor == System::IMU_STEREO ||
-           sensor == System::IMU_RGBD;
-}
-
-static inline bool PanoVioPoseDebugEnabled()
-{
-    // Verbose pose debug for diagnosing pano VIO drift.
-    // Keep OFF by default to avoid huge logs. Enable with:
-    //   ORB_PANO_VIO_DEBUG=1
-    return EnvFlagEnabled("ORB_PANO_VIO_DEBUG", false);
-}
-
-static inline int PanoVioPoseDebugStartFrame()
-{
-    return EnvIntValue("ORB_PANO_VIO_DEBUG_START", 0);
-}
-
-static inline int PanoVioPoseDebugEndFrame()
-{
-    return EnvIntValue("ORB_PANO_VIO_DEBUG_END", -1);
-}
-
-static inline int PanoVioPoseDebugStride()
-{
-    const int s = EnvIntValue("ORB_PANO_VIO_DEBUG_STRIDE", 1);
-    return std::max(1, s);
-}
-
-static inline bool ShouldPrintPanoVioPoseDebug(const int frameId, const bool isPano, const int sensor)
-{
-    if(!PanoVioPoseDebugEnabled()) return false;
-    if(!isPano || !IsImuSensor(sensor)) return false;
-
-    const int start = PanoVioPoseDebugStartFrame();
-    const int end = PanoVioPoseDebugEndFrame();
-    const int stride = PanoVioPoseDebugStride();
-
-    if(frameId < start) return false;
-    if(end >= 0 && frameId > end) return false;
-    return ((frameId - start) % stride) == 0;
-}
-
-static inline double ClampDouble(const double v, const double lo, const double hi)
-{
-    return std::max(lo, std::min(hi, v));
-}
-
-static inline double RotationAngleDeg(const Eigen::Matrix3f& R)
-{
-    const double c = ClampDouble((static_cast<double>(R.trace()) - 1.0) * 0.5, -1.0, 1.0);
-    return std::acos(c) * 180.0 / M_PI;
-}
-
-static inline Eigen::Vector3f CameraCenterFromTcw(const Sophus::SE3f& Tcw)
-{
-    return -Tcw.rotationMatrix().transpose() * Tcw.translation();
-}
-
-static inline double PoseDeltaTrans(const Sophus::SE3f& TcwA, const Sophus::SE3f& TcwB)
-{
-    return static_cast<double>((CameraCenterFromTcw(TcwB) - CameraCenterFromTcw(TcwA)).norm());
-}
-
-static inline double PoseDeltaRotDeg(const Sophus::SE3f& TcwA, const Sophus::SE3f& TcwB)
-{
-    const Eigen::Matrix3f R = TcwB.rotationMatrix() * TcwA.rotationMatrix().transpose();
-    return RotationAngleDeg(R);
-}
-
-static inline int CountCurrentFrameMP(const Frame& F, int* nObs, int* nOutliers)
-{
-    int nMP = 0;
-    int obs = 0;
-    int out = 0;
-
-    for(int i = 0; i < F.N; ++i)
-    {
-        MapPoint* pMP = F.mvpMapPoints[i];
-        if(!pMP) continue;
-        ++nMP;
-        if(pMP->Observations() > 0) ++obs;
-        if(i < static_cast<int>(F.mvbOutlier.size()) && F.mvbOutlier[i]) ++out;
-    }
-
-    if(nObs) *nObs = obs;
-    if(nOutliers) *nOutliers = out;
-    return nMP;
-}
-
-static inline std::string Bool01(bool v);
-
-static inline void PrintPredictPoseDebug(const char* src,
-                                         Frame& currentFrame,
-                                         const Sophus::SE3f& TcwSrc,
-                                         const float dt,
-                                         const Eigen::Vector3f& Vwb,
-                                         const bool mbMapUpdated,
-                                         const bool isPano,
-                                         const int sensor)
-{
-    if(!ShouldPrintPanoVioPoseDebug(currentFrame.mnId, isPano, sensor)) return;
-
-    const Sophus::SE3f TcwPred = currentFrame.GetPose();
-    const Eigen::Vector3f OwPred = CameraCenterFromTcw(TcwPred);
-    const Eigen::Vector3f OwSrc  = CameraCenterFromTcw(TcwSrc);
-    const double dOw = static_cast<double>((OwPred - OwSrc).norm());
-    const double dRot = PoseDeltaRotDeg(TcwSrc, TcwPred);
-
-    cout << fixed << setprecision(6)
-         << "[VIO-PREDICT] "
-         << "FrameId=" << currentFrame.mnId
-         << " t=" << currentFrame.mTimeStamp
-         << " src=" << src
-         << " mbMapUpdated=" << Bool01(mbMapUpdated)
-         << " dt=" << dt
-         << " dOw=" << dOw
-         << " dRotDeg=" << dRot
-         << " velNorm=" << Vwb.norm()
-         << " OwPred=[" << OwPred.x() << "," << OwPred.y() << "," << OwPred.z() << "]"
-         << " bg=[" << currentFrame.mImuBias.bwx << "," << currentFrame.mImuBias.bwy << "," << currentFrame.mImuBias.bwz << "]"
-         << " ba=[" << currentFrame.mImuBias.bax << "," << currentFrame.mImuBias.bay << "," << currentFrame.mImuBias.baz << "]"
-         << endl;
-}
-
-static inline bool IsEquirectangularCamera(const GeometricCamera* pCam)
-{
-    return pCam && pCam->GetType() == GeometricCamera::CAM_EQUIRECTANGULAR;
-}
-
-static inline bool KeepRecentlyInitializedPanoImuMapForDebug()
-{
-    // Strict VIO diagnosis: keep ORB-SLAM3 original reset behavior.
-    // Do not keep a failed recently-initialized pano IMU map alive.
-    return false;
-}
-
-static inline int PanoImuMinInliersAfterInit()
-{
-    // Strict mode: use ORB-SLAM3 monocular-inertial gate.
-    // No relaxed pano threshold.
-    return 15;
-}
-
-static inline int PanoImuMinInliersBeforeInit()
-{
-    // Strict mode: use ORB-SLAM3 monocular-inertial gate before IMU init.
-    return 50;
-}
-
-static inline std::string Bool01(bool v)
-{
-    return v ? "1" : "0";
-}
-
 static inline std::string ToUpperCopy(std::string s)
 {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (unsigned char)std::toupper(c); });
@@ -891,7 +687,13 @@ void Tracking::newParameterLoader(Settings *settings) {
     Sophus::SE3f Tbc = settings->Tbc();
     mInsertKFsLost = settings->insertKFsWhenLost();
     mImuFreq = settings->imuFrequency();
-    mImuPer = 0.001; //1.0 / (double) mImuFreq;     //TODO: ESTO ESTA BIEN?
+    if(mImuFreq > 0.0f)
+        mImuPer = 1.0f / mImuFreq;
+    else
+    {
+        std::cerr << "*IMU.Frequency must be > 0, fallback mImuPer=0.001s*" << std::endl;
+        mImuPer = 0.001f;
+    }
     float Ng = settings->noiseGyro();
     float Na = settings->noiseAcc();
     float Ngw = settings->gyroWalk();
@@ -1728,14 +1530,24 @@ bool Tracking::ParseIMUParamFile(cv::FileStorage &fSettings)
     float Ng, Na, Ngw, Naw;
 
     node = fSettings["IMU.Frequency"];
-    if(!node.empty() && node.isInt())
+    if(!node.empty() && (node.isInt() || node.isReal()))
     {
-        mImuFreq = node.operator int();
-        mImuPer = 0.001; //1.0 / (double) mImuFreq;
+        if(node.isInt())
+            mImuFreq = static_cast<float>(node.operator int());
+        else
+            mImuFreq = static_cast<float>(node.real());
+
+        if(mImuFreq > 0.0f)
+            mImuPer = 1.0f / mImuFreq;
+        else
+        {
+            std::cerr << "*IMU.Frequency parameter must be > 0*" << std::endl;
+            b_miss_params = true;
+        }
     }
     else
     {
-        std::cerr << "*IMU.Frequency parameter doesn't exist or is not an integer*" << std::endl;
+        std::cerr << "*IMU.Frequency parameter doesn't exist or is not a number*" << std::endl;
         b_miss_params = true;
     }
 
@@ -2278,9 +2090,6 @@ bool Tracking::PredictStateIMU()
         mCurrentFrame.mImuBias = mpLastKeyFrame->GetImuBias();
         mCurrentFrame.mPredBias = mCurrentFrame.mImuBias;
 
-        const bool isPano = IsEquirectangularCamera(mCurrentFrame.mpCamera) || IsEquirectangularCamera(mpCamera);
-        PrintPredictPoseDebug("lastKF", mCurrentFrame, mpLastKeyFrame->GetPose(), t12, Vwb1, mbMapUpdated, isPano, mSensor);
-
         return true;
     }
     else if(!mbMapUpdated)
@@ -2299,9 +2108,6 @@ bool Tracking::PredictStateIMU()
 
         mCurrentFrame.mImuBias = mLastFrame.mImuBias;
         mCurrentFrame.mPredBias = mCurrentFrame.mImuBias;
-
-        const bool isPano = IsEquirectangularCamera(mCurrentFrame.mpCamera) || IsEquirectangularCamera(mpCamera);
-        PrintPredictPoseDebug("lastFrame", mCurrentFrame, mLastFrame.GetPose(), t12, Vwb1, mbMapUpdated, isPano, mSensor);
 
         return true;
     }
@@ -2683,34 +2489,13 @@ void Tracking::Track()
             {
                 Verbose::PrintMess("Track lost for less than one second...", Verbose::VERBOSITY_NORMAL);
 
-                Map* pMapDbg = mpAtlas ? mpAtlas->GetCurrentMap() : nullptr;
-                const bool bMapImuInitialized = pMapDbg ? pMapDbg->isImuInitialized() : false;
-                const bool bMapBA1 = pMapDbg ? pMapDbg->GetIniertialBA1() : false;
-                const bool bMapBA2 = pMapDbg ? pMapDbg->GetIniertialBA2() : false;
-                const bool bPanoFrame = IsEquirectangularCamera(mCurrentFrame.mpCamera) ||
-                                        IsEquirectangularCamera(mpCamera);
-
-                cout << "[IMU-RESET-CHECK] "
-                     << "FrameId=" << mCurrentFrame.mnId
-                     << " t=" << fixed << setprecision(6) << mCurrentFrame.mTimeStamp
-                     << " imuInit=" << Bool01(bMapImuInitialized)
-                     << " BA1=" << Bool01(bMapBA1)
-                     << " BA2=" << Bool01(bMapBA2)
-                     << " isPano=" << Bool01(bPanoFrame)
-                     << " mnMatchesInliers=" << mnMatchesInliers
-                     << " lastRelocFrameId=" << mnLastRelocFrameId
-                     << " keepRecentPanoImuMap=" << Bool01(KeepRecentlyInitializedPanoImuMapForDebug())
-                     << endl;
-
-                if(!bMapImuInitialized)
+                if(!pCurrentMap->isImuInitialized())
                 {
                     cout << "IMU is not initialized. Reseting active map..." << endl;
                     mpSystem->ResetActiveMap();
                 }
-                else if(!bMapBA2)
+                else if(!pCurrentMap->GetIniertialBA2())
                 {
-                    // Strict ORB-SLAM3 behavior: if inertial tracking fails before BA2,
-                    // reset the active map.  No visual fallback and no debug map keeping.
                     cout << "IMU is not or recently initialized. Reseting active map..." << endl;
                     mpSystem->ResetActiveMap();
                 }
@@ -3482,21 +3267,7 @@ bool Tracking::TrackWithMotionModel()
     if (mpAtlas->isImuInitialized() && (mCurrentFrame.mnId>mnLastRelocFrameId+mnFramesToResetIMU))
     {
         // Predict state with IMU if it is initialized and it doesnt need reset.
-        // Original ORB-SLAM3 returns true here and lets TrackLocalMap() do the
-        // projection matching. Keep that logic; only add optional diagnostics.
-        const bool isPano = IsEquirectangularCamera(mCurrentFrame.mpCamera) || IsEquirectangularCamera(mpCamera);
-        const bool bPredOk = PredictStateIMU();
-        if(ShouldPrintPanoVioPoseDebug(mCurrentFrame.mnId, isPano, mSensor))
-        {
-            cout << "[TMM-IMU-PREDICT] "
-                 << "FrameId=" << mCurrentFrame.mnId
-                 << " t=" << fixed << setprecision(6) << mCurrentFrame.mTimeStamp
-                 << " predOk=" << Bool01(bPredOk)
-                 << " imuInit=" << Bool01(mpAtlas->isImuInitialized())
-                 << " lastRelocFrameId=" << mnLastRelocFrameId
-                 << " framesToResetIMU=" << mnFramesToResetIMU
-                 << endl;
-        }
+        PredictStateIMU();
         return true;
     }
     else
@@ -3596,14 +3367,6 @@ bool Tracking::TrackLocalMap()
         SearchLocalPoints();
     }
 
-    const bool isPano = IsEquirectangularCamera(mCurrentFrame.mpCamera) || IsEquirectangularCamera(mpCamera);
-    const bool bPrintPanoVioPoseDebug = ShouldPrintPanoVioPoseDebug(mCurrentFrame.mnId, isPano, mSensor);
-    const Sophus::SE3f TcwBeforePoseOpt = mCurrentFrame.GetPose();
-
-    int nMPBeforeOptObs = 0;
-    int nMPBeforeOptOut = 0;
-    const int nMPBeforeOpt = CountCurrentFrameMP(mCurrentFrame, &nMPBeforeOptObs, &nMPBeforeOptOut);
-    const int nLocalMapPointsForDebug = static_cast<int>(mvpLocalMapPoints.size());
 
     // TOO check outliers before PO
     int aux1 = 0, aux2=0;
@@ -3670,11 +3433,6 @@ bool Tracking::TrackLocalMap()
         }
     }
 
-    const Sophus::SE3f TcwAfterPoseOpt = mCurrentFrame.GetPose();
-
-    int nMPAfterOptObs = 0;
-    int nMPAfterOptOut = 0;
-    const int nMPAfterOpt = CountCurrentFrameMP(mCurrentFrame, &nMPAfterOptObs, &nMPAfterOptOut);
 
     aux1 = 0; aux2 = 0;
     for(int i=0; i<mCurrentFrame.N; i++)
@@ -3689,13 +3447,7 @@ bool Tracking::TrackLocalMap()
 
     mnMatchesInliers = 0;
 
-    // -------------------------------------------------------------------------
     // Update MapPoints Statistics
-    // -------------------------------------------------------------------------
-    // For pano + skipped optimization:
-    // - Do NOT rely on mvbOutlier flag generated by wrong reprojection model.
-    // - Keep the existing logic, but treat points as inliers if they exist and are not explicitly outliers.
-    // -------------------------------------------------------------------------
     for(int i=0; i<mCurrentFrame.N; i++)
     {
         if(mCurrentFrame.mvpMapPoints[i])
@@ -3727,62 +3479,6 @@ bool Tracking::TrackLocalMap()
     // More restrictive if there was a relocalization recently
     mpLocalMapper->mnMatchesInliers = mnMatchesInliers;
 
-    {
-        Map* pMapDbg = mpAtlas ? mpAtlas->GetCurrentMap() : nullptr;
-        const bool bMapImuInitialized = pMapDbg ? pMapDbg->isImuInitialized() : false;
-        const bool bMapBA1 = pMapDbg ? pMapDbg->GetIniertialBA1() : false;
-        const bool bMapBA2 = pMapDbg ? pMapDbg->GetIniertialBA2() : false;
-        const double dOwOpt = PoseDeltaTrans(TcwBeforePoseOpt, TcwAfterPoseOpt);
-        const double dRotOptDeg = PoseDeltaRotDeg(TcwBeforePoseOpt, TcwAfterPoseOpt);
-        const double velNorm = mCurrentFrame.HasVelocity() ? static_cast<double>(mCurrentFrame.GetVelocity().norm()) : -1.0;
-
-        cout << fixed << setprecision(6)
-             << "[TLM-INLIERS] "
-             << "FrameId=" << mCurrentFrame.mnId
-             << " t=" << mCurrentFrame.mTimeStamp
-             << " sensor=" << mSensor
-             << " isPano=" << Bool01(isPano)
-             << " imuInit=" << Bool01(bMapImuInitialized)
-             << " BA1=" << Bool01(bMapBA1)
-             << " BA2=" << Bool01(bMapBA2)
-             << " state=" << mState
-             << " mbMapUpdated=" << Bool01(mbMapUpdated)
-             << " localMP=" << nLocalMapPointsForDebug
-             << " beforeMP=" << nMPBeforeOpt
-             << " beforeObs=" << nMPBeforeOptObs
-             << " beforeOut=" << nMPBeforeOptOut
-             << " poseOptReturn=" << inliers
-             << " afterMP=" << nMPAfterOpt
-             << " afterObs=" << nMPAfterOptObs
-             << " afterOut=" << nMPAfterOptOut
-             << " mnMatchesInliers=" << mnMatchesInliers
-             << " dOwOpt=" << dOwOpt
-             << " dRotOptDeg=" << dRotOptDeg
-             << " velNorm=" << velNorm
-             << endl;
-
-        if(bPrintPanoVioPoseDebug)
-        {
-            const Eigen::Vector3f OwBefore = CameraCenterFromTcw(TcwBeforePoseOpt);
-            const Eigen::Vector3f OwAfter  = CameraCenterFromTcw(TcwAfterPoseOpt);
-            cout << fixed << setprecision(6)
-                 << "[VIO-TLM-POSE] "
-                 << "FrameId=" << mCurrentFrame.mnId
-                 << " t=" << mCurrentFrame.mTimeStamp
-                 << " imuInit=" << Bool01(bMapImuInitialized)
-                 << " BA1=" << Bool01(bMapBA1)
-                 << " BA2=" << Bool01(bMapBA2)
-                 << " beforeOw=[" << OwBefore.x() << "," << OwBefore.y() << "," << OwBefore.z() << "]"
-                 << " afterOw=[" << OwAfter.x() << "," << OwAfter.y() << "," << OwAfter.z() << "]"
-                 << " dOwOpt=" << dOwOpt
-                 << " dRotOptDeg=" << dRotOptDeg
-                 << " beforeMP=" << nMPBeforeOpt
-                 << " afterMP=" << nMPAfterOpt
-                 << " afterOut=" << nMPAfterOptOut
-                 << " mnMatchesInliers=" << mnMatchesInliers
-                 << endl;
-        }
-    }
 
     // --- relocalization window gate ---
     if(mCurrentFrame.mnId < mnLastRelocFrameId + mMaxFrames)
@@ -3797,23 +3493,9 @@ bool Tracking::TrackLocalMap()
     // --- sensor-specific gates ---
     if(mSensor == System::IMU_MONOCULAR)
     {
-        const bool bImuInitialized = mpAtlas->isImuInitialized();
-        const int minInliersAfterImuInit  = isPano ? PanoImuMinInliersAfterInit()  : 15;
-        const int minInliersBeforeImuInit = isPano ? PanoImuMinInliersBeforeInit() : 50;
-
-        if((mnMatchesInliers < minInliersAfterImuInit && bImuInitialized) ||
-           (mnMatchesInliers < minInliersBeforeImuInit && !bImuInitialized))
-        {
-            cout << "[TLM-GATE] "
-                 << "FrameId=" << mCurrentFrame.mnId
-                 << " isPano=" << Bool01(isPano)
-                 << " imuInit=" << Bool01(bImuInitialized)
-                 << " mnMatchesInliers=" << mnMatchesInliers
-                 << " minAfterInit=" << minInliersAfterImuInit
-                 << " minBeforeInit=" << minInliersBeforeImuInit
-                 << endl;
+        if((mnMatchesInliers < 15 && mpAtlas->isImuInitialized()) ||
+           (mnMatchesInliers < 50 && !mpAtlas->isImuInitialized()))
             return false;
-        }
         else
             return true;
     }
@@ -4000,21 +3682,7 @@ void Tracking::CreateNewKeyFrame()
 
     KeyFrame* pKF = new KeyFrame(mCurrentFrame,mpAtlas->GetCurrentMap(),mpKeyFrameDB);
 
-    // Original ORB-SLAM3 only marks new keyframes as inertial after the map has
-    // completed IMU initialization. In pano VIO this can leave the initialization
-    // window with visual-only KFs, causing messages like "KF x not set to inertial"
-    // during LocalInertialBA/GBA and making the IMU chain fragile.
-    // For IMU sensors, mark a KF inertial whenever it actually carries a valid
-    // preintegrated measurement from the previous KF. This does not enable visual
-    // fallback; it only preserves the IMU factor chain needed for initialization.
-    if(mSensor == System::IMU_MONOCULAR ||
-       mSensor == System::IMU_STEREO ||
-       mSensor == System::IMU_RGBD)
-    {
-        if(pKF->mpImuPreintegrated)
-            pKF->bImu = true;
-    }
-    else if(mpAtlas->isImuInitialized()) //  || mpLocalMapper->IsInitializing())
+    if(mpAtlas->isImuInitialized()) //  || mpLocalMapper->IsInitializing())
     {
         pKF->bImu = true;
     }
