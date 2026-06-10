@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <cmath>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -34,6 +35,7 @@
 #endif
 
 #include<opencv2/core/core.hpp>
+#include<opencv2/core/persistence.hpp>
 
 #include<System.h>
 #include "ImuTypes.h"
@@ -54,6 +56,60 @@ static double GetEnvDouble(const char* name, double default_value)
     try { return std::stod(std::string(v)); }
     catch(...) { return default_value; }
 }
+
+static int ReadOptionalIntFromConfig(const std::string& settings_path,
+                                     const std::vector<std::string>& keys,
+                                     const int defaultValue,
+                                     const std::string& printableName)
+{
+    cv::FileStorage fs(settings_path, cv::FileStorage::READ);
+    if(!fs.isOpened())
+    {
+        cerr << "[WARN] Cannot open settings file to read " << printableName
+             << ": " << settings_path << endl;
+        return defaultValue;
+    }
+
+    cv::FileNode node;
+    std::string usedKey;
+    for(const std::string& key : keys)
+    {
+        node = fs[key];
+        if(!node.empty())
+        {
+            usedKey = key;
+            break;
+        }
+    }
+
+    if(node.empty())
+        return defaultValue;
+
+    int v = defaultValue;
+    if(node.isInt())
+        v = (int)node;
+    else if(node.isReal())
+        v = (int)std::lround((double)node.real());
+    else
+    {
+        cerr << "[ERROR] " << printableName << " must be an integer (>=0). YAML key: "
+             << usedKey << endl;
+        exit(-1);
+    }
+
+    if(v < 0) v = 0;
+    return v;
+}
+
+static int ReadStartFrameFromConfig(const std::string& settings_path)
+{
+    return ReadOptionalIntFromConfig(settings_path,
+                                     {"System.StartFrame", "system.startframe",
+                                      "Camera.StartFrame", "Camera.startFrame", "camera.startframe"},
+                                     0,
+                                     "System.StartFrame");
+}
+
 int main(int argc, char *argv[])
 {
 
@@ -92,6 +148,11 @@ int main(int argc, char *argv[])
     const double imageTimeOffsetSec = GetEnvDouble("ORB_IMAGE_TIME_OFFSET_SEC", 0.0);
     cout << "[TIME-OFFSET] ORB_IMAGE_TIME_OFFSET_SEC=" << imageTimeOffsetSec << " sec" << endl;
 
+    // System.StartFrame is the original image index to start from.
+    // 0 = first frame. For VIO, IMU start is also reset to this frame's shifted timestamp.
+    const int startFrameCfg = ReadStartFrameFromConfig(string(argv[2]));
+    cout << "[START-FRAME] System.StartFrame=" << startFrameCfg << " (0 means first frame)" << endl;
+
     // Load all sequences:
     int seq;
     vector< vector<string> > vstrImageFilenames;
@@ -101,6 +162,7 @@ int main(int argc, char *argv[])
     vector<int> nImages;
     vector<int> nImu;
     vector<int> first_imu(num_seq,0);
+    vector<int> start_frame(num_seq,0);
 
     vstrImageFilenames.resize(num_seq);
     vTimestampsCam.resize(num_seq);
@@ -129,7 +191,6 @@ int main(int argc, char *argv[])
         cout << "LOADED!" << endl;
 
         nImages[seq] = vstrImageFilenames[seq].size();
-        tot_images += nImages[seq];
         nImu[seq] = vTimestampsImu[seq].size();
 
         if((nImages[seq]<=0)||(nImu[seq]<=0))
@@ -138,12 +199,24 @@ int main(int argc, char *argv[])
             return 1;
         }
 
+        if(startFrameCfg >= nImages[seq])
+        {
+            cerr << "[START-FRAME] ERROR: System.StartFrame=" << startFrameCfg
+                 << " is out of range for sequence " << seq
+                 << ". Total images=" << nImages[seq]
+                 << ", valid range=[0, " << (nImages[seq]-1) << "]" << endl;
+            return 1;
+        }
+
+        start_frame[seq] = std::max(0, startFrameCfg);
+        tot_images += (nImages[seq] - start_frame[seq]);
+
         // Find first imu to be considered.
-        // IMPORTANT for time-offset scan:
+        // IMPORTANT for time-offset scan and System.StartFrame:
         // If the image timestamp passed to SLAM is shifted by ORB_IMAGE_TIME_OFFSET_SEC,
         // the IMU selection boundary must use the same shifted timestamp. Otherwise positive
         // offsets make the image time later than the last IMU sample we feed to Tracking.
-        const double firstCamTimeForImu = vTimestampsCam[seq][0] + imageTimeOffsetSec;
+        const double firstCamTimeForImu = vTimestampsCam[seq][start_frame[seq]] + imageTimeOffsetSec;
 
         while(first_imu[seq] < nImu[seq] &&
               vTimestampsImu[seq][first_imu[seq]] <= firstCamTimeForImu)
@@ -167,7 +240,8 @@ int main(int argc, char *argv[])
         }
 
         cout << "[TIME-OFFSET] seq=" << seq
-             << " first_cam_raw=" << fixed << setprecision(9) << vTimestampsCam[seq][0]
+             << " start_frame=" << start_frame[seq]
+             << " first_cam_raw=" << fixed << setprecision(9) << vTimestampsCam[seq][start_frame[seq]]
              << " first_cam_slam=" << firstCamTimeForImu
              << " first_imu_idx=" << first_imu[seq]
              << " first_imu_time=" << vTimestampsImu[seq][first_imu[seq]]
@@ -189,6 +263,7 @@ int main(int argc, char *argv[])
     double t_track = 0.f;
 
     int proccIm=0;
+    int globalTrackIdx = 0;
     for (seq = 0; seq<num_seq; seq++)
     {
 
@@ -196,7 +271,8 @@ int main(int argc, char *argv[])
         cv::Mat im;
         vector<ORB_SLAM3::IMU::Point> vImuMeas;
         proccIm = 0;
-        for(int ni=0; ni<nImages[seq]; ni++, proccIm++)
+        const int seqStartFrame = start_frame[seq];
+        for(int ni=seqStartFrame; ni<nImages[seq]; ni++, proccIm++)
         {
             // Read image from file
             im = cv::imread(vstrImageFilenames[seq][ni],cv::IMREAD_UNCHANGED); //CV_LOAD_IMAGE_UNCHANGED);
@@ -238,7 +314,7 @@ int main(int argc, char *argv[])
             // tframe is already corrected by ORB_IMAGE_TIME_OFFSET_SEC.
             vImuMeas.clear();
 
-            if(ni > 0)
+            if(proccIm > 0)
             {
                 const int imu_start_idx = first_imu[seq];
 
@@ -303,14 +379,16 @@ int main(int argc, char *argv[])
             ttrack_tot += ttrack;
             // std::cout << "ttrack: " << ttrack << std::endl;
 
-            vTimesTrack[ni]=ttrack;
+            if(globalTrackIdx < static_cast<int>(vTimesTrack.size()))
+                vTimesTrack[globalTrackIdx] = ttrack;
+            globalTrackIdx++;
 
             // Wait to load the next frame. Use raw camera timestamps here: this only
             // controls playback speed and must not mix raw and shifted timestamps.
             double T=0;
             if(ni<nImages[seq]-1)
                 T = vTimestampsCam[seq][ni+1]-tframe_raw;
-            else if(ni>0)
+            else if(ni>seqStartFrame)
                 T = tframe_raw-vTimestampsCam[seq][ni-1];
 
             if(T > 0.0 && ttrack<T)

@@ -21,6 +21,7 @@
 #include<fstream>
 #include<chrono>
 #include<cmath>
+#include<sstream>
 #include<unistd.h>
 
 #include<opencv2/core/core.hpp>
@@ -32,38 +33,72 @@ using namespace std;
 
 void LoadImages(const string &strImagePath, const string &strPathTimes,
                 vector<string> &vstrImages, vector<double> &vTimeStamps,
+                const int startFrame,
                 const int frameSkip);
 
-// Read optional config key:
-//   Camera.frameskip (int, default 0)
-// Also accepts: camera.frameskip
-static int ReadFrameSkipFromConfig(const std::string& settings_path)
+// Read optional integer config key from YAML.
+// Used by:
+//   System.StartFrame  : original image index to start from, 0 = first frame
+//   Camera.frameskip   : skip N frames between processed frames, 0 = no subsampling
+static int ReadOptionalIntFromConfig(const std::string& settings_path,
+                                     const std::vector<std::string>& keys,
+                                     const int defaultValue,
+                                     const std::string& printableName)
 {
     cv::FileStorage fs(settings_path, cv::FileStorage::READ);
     if(!fs.isOpened())
     {
-        cerr << "[WARN] Cannot open settings file to read Camera.frameskip: " << settings_path << endl;
-        return 0;
+        cerr << "[WARN] Cannot open settings file to read " << printableName
+             << ": " << settings_path << endl;
+        return defaultValue;
     }
 
-    cv::FileNode node = fs["Camera.frameskip"];
-    if(node.empty()) node = fs["camera.frameskip"]; // fallback
+    cv::FileNode node;
+    std::string usedKey;
+    for(const std::string& key : keys)
+    {
+        node = fs[key];
+        if(!node.empty())
+        {
+            usedKey = key;
+            break;
+        }
+    }
 
-    if(node.empty()) return 0;
+    if(node.empty())
+        return defaultValue;
 
-    int v = 0;
+    int v = defaultValue;
     if(node.isInt())
         v = (int)node;
     else if(node.isReal())
         v = (int)std::lround((double)node.real());
     else
     {
-        cerr << "[ERROR] Camera.frameskip must be an integer (>=0)." << endl;
+        cerr << "[ERROR] " << printableName << " must be an integer (>=0). YAML key: "
+             << usedKey << endl;
         exit(-1);
     }
 
     if(v < 0) v = 0;
     return v;
+}
+
+static int ReadFrameSkipFromConfig(const std::string& settings_path)
+{
+    return ReadOptionalIntFromConfig(settings_path,
+                                     {"Camera.frameskip", "camera.frameskip"},
+                                     0,
+                                     "Camera.frameskip");
+}
+
+static int ReadStartFrameFromConfig(const std::string& settings_path)
+{
+    return ReadOptionalIntFromConfig(settings_path,
+                                     {"System.StartFrame", "system.startframe",
+                                      "Camera.StartFrame", "Camera.startFrame", "camera.startframe"},
+                                     0,
+                                     "System.StartFrame");
 }
 
 int main(int argc, char **argv)
@@ -74,13 +109,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    // Optional: frame skipping (skip N frames between processed frames)
-    //  - 0: process every frame
-    //  - 1: process 1/2 frames (keep 0,2,4,...) and never read skipped images
-    //  - 2: process 1/3 frames (keep 0,3,6,...) and never read skipped images
+    // Optional start frame and frame skipping.
+    //  - System.StartFrame: original image index to start from, 0 = first frame
+    //  - Camera.frameskip : skip N frames between processed frames after StartFrame
+    const int startFrame = ReadStartFrameFromConfig(string(argv[2]));
     const int frameSkip = ReadFrameSkipFromConfig(string(argv[2]));
+
+    cout << "[INFO] System.StartFrame = " << startFrame << " (0 means first frame)" << endl;
     if(frameSkip > 0)
-        cout << "[INFO] Camera.frameskip = " << frameSkip << " (keep every " << (frameSkip+1) << "th frame)" << endl;
+        cout << "[INFO] Camera.frameskip = " << frameSkip << " (keep every " << (frameSkip+1)
+             << "th frame after System.StartFrame)" << endl;
 
     const int num_seq = (argc-3)/2;
     cout << "num_seq = " << num_seq << endl;
@@ -106,10 +144,17 @@ int main(int argc, char **argv)
     for (seq = 0; seq<num_seq; seq++)
     {
         cout << "Loading images for sequence " << seq << "...";
-        LoadImages(string(argv[(2*seq)+3]) + "/mav0/cam0/data", string(argv[(2*seq)+4]), vstrImageFilenames[seq], vTimestampsCam[seq], frameSkip);
+        LoadImages(string(argv[(2*seq)+3]) + "/mav0/cam0/data", string(argv[(2*seq)+4]),
+                   vstrImageFilenames[seq], vTimestampsCam[seq], startFrame, frameSkip);
         cout << "LOADED!" << endl;
 
         nImages[seq] = vstrImageFilenames[seq].size();
+        if(nImages[seq] <= 0)
+        {
+            cerr << "[ERROR] No images left after applying System.StartFrame=" << startFrame
+                 << " and Camera.frameskip=" << frameSkip << " for sequence " << seq << endl;
+            return 1;
+        }
         tot_images += nImages[seq];
     }
 
@@ -251,6 +296,7 @@ int main(int argc, char **argv)
 
 void LoadImages(const string &strImagePath, const string &strPathTimes,
                 vector<string> &vstrImages, vector<double> &vTimeStamps,
+                const int startFrame,
                 const int frameSkip)
 {
     ifstream fTimes;
@@ -260,9 +306,11 @@ void LoadImages(const string &strImagePath, const string &strPathTimes,
         cerr << "[ERROR] Cannot open times file: " << strPathTimes << endl;
         exit(-1);
     }
+
     vTimeStamps.reserve(5000);
     vstrImages.reserve(5000);
 
+    const int start = std::max(0, startFrame);
     const int step = std::max(0, frameSkip) + 1;
     int rawCount = 0;
     int keptCount = 0;
@@ -273,10 +321,16 @@ void LoadImages(const string &strImagePath, const string &strPathTimes,
         getline(fTimes,s);
         if(!s.empty())
         {
+            const int rawIndex = rawCount;
             ++rawCount;
 
-            // keep every (frameSkip+1)th frame
-            if((rawCount-1) % step != 0)
+            // System.StartFrame is defined on the original times-file frame index.
+            if(rawIndex < start)
+                continue;
+
+            // Camera.frameskip is applied after System.StartFrame.
+            // Example: StartFrame=300, frameskip=1 keeps raw frames 300,302,304...
+            if(((rawIndex - start) % step) != 0)
                 continue;
 
             stringstream ss;
@@ -306,11 +360,14 @@ void LoadImages(const string &strImagePath, const string &strPathTimes,
             vstrImages.push_back(strImagePath + "/" + ts_str + ".png");
             vTimeStamps.push_back((double)t_ns*1e-9);
             ++keptCount;
-
         }
     }
 
-    if(frameSkip > 0)
-        cout << "\n[INFO] LoadImages: raw frames=" << rawCount << ", kept=" << keptCount
-             << " (step=" << step << ")" << endl;
+    if(startFrame > 0 || frameSkip > 0)
+    {
+        cout << "\n[INFO] LoadImages: raw frames=" << rawCount
+             << ", start_frame=" << start
+             << ", kept=" << keptCount
+             << ", step=" << step << endl;
+    }
 }
